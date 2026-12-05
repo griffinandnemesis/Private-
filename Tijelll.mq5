@@ -22,6 +22,7 @@ CTrade trade;
 input int FastEMA = 60;
 input int SlowEMA = 70;
 input int ExitEMA = 13;   // EMA used for the exit rule (replaces fixed SL/TP)
+input bool ReentryFullCandle = true;   // Re-entry needs the WHOLE candle back beyond EMA 13 (false = close only)
 input ENUM_TIMEFRAMES SignalTF = PERIOD_M1;
 
 //--- Risk settings
@@ -35,6 +36,7 @@ int slowHandle = INVALID_HANDLE;
 int exitHandle = INVALID_HANDLE;
 
 datetime lastBarTime = 0;
+int reentryDir = 0;   // +1 = BUY closed by EMA 13 exit (may re-enter BUY), -1 = SELL, 0 = none
 
 //+------------------------------------------------------------------+
 int OnInit()
@@ -122,7 +124,14 @@ void OnTick()
       (fast[0] >= slow[0] && fast[1] < slow[1]);
 
    if(!buySignal && !sellSignal)
+     {
+      // No new crossover: look for a re-entry after an EMA 13 exit.
+      TryReentry();
       return;
+     }
+
+// A fresh crossover starts a new cycle, so cancel any pending re-entry.
+   reentryDir = 0;
 
 // Check positions belonging to this EA and symbol.
    bool hasPosition = false;
@@ -262,8 +271,113 @@ void CloseOnExitEMA()
          continue;
 
       if(!trade.PositionClose(ticket) || !TradeResultOK())
+        {
          Print("EMA ", ExitEMA, " exit close failed: ",
                trade.ResultRetcodeDescription());
+         continue;
+        }
+
+      Print("EMA ", ExitEMA, " exit: candle ",
+            TimeToString(iTime(_Symbol, SignalTF, 1)),
+            " high=", DoubleToString(candleHigh, _Digits),
+            " low=", DoubleToString(candleLow, _Digits),
+            " EMA=", DoubleToString(ema[0], _Digits));
+
+      // Allow a re-entry in the same direction once price comes back.
+      reentryDir = closeBuy ? 1 : -1;
+     }
+  }
+
+//+------------------------------------------------------------------+
+bool HasOwnPosition()
+  {
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong ticket = PositionGetTicket(i);
+
+      if(ticket == 0)
+         continue;
+
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol)
+         continue;
+
+      if((ulong)PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+         return true;
+     }
+
+   return false;
+  }
+
+//+------------------------------------------------------------------+
+bool OpenPosition(bool isBuy, string comment)
+  {
+   double volume = NormalizeVolume(Lots);
+
+   if(volume <= 0)
+     {
+      Print("Invalid volume for this broker.");
+      return false;
+     }
+
+   bool ok = isBuy ? trade.Buy(volume, _Symbol, 0, 0, 0, comment)
+                   : trade.Sell(volume, _Symbol, 0, 0, 0, comment);
+
+   if(!ok)
+     {
+      Print(comment, " request failed: ", trade.ResultRetcodeDescription());
+      return false;
+     }
+
+   if(!TradeResultOK())
+     {
+      Print(comment, " not confirmed: ", trade.ResultRetcodeDescription());
+      return false;
+     }
+
+   return true;
+  }
+
+//+------------------------------------------------------------------+
+//| Re-entry after an EMA 13 exit (only in the direction just closed).|
+//|  BUY : EMA70 < EMA60, EMA13 > EMA60, candle back above EMA 13    |
+//|  SELL: EMA70 > EMA60, EMA13 < EMA60, candle back below EMA 13    |
+//| "Back above/below" = whole candle (low > EMA13 / high < EMA13),  |
+//| or just the close when ReentryFullCandle = false.                |
+//+------------------------------------------------------------------+
+void TryReentry()
+  {
+   if(reentryDir == 0 || HasOwnPosition())
+      return;
+
+   double f[1], s[1], e[1];
+
+   if(CopyBuffer(fastHandle, 0, 1, 1, f) != 1 ||
+      CopyBuffer(slowHandle, 0, 1, 1, s) != 1 ||
+      CopyBuffer(exitHandle, 0, 1, 1, e) != 1)
+      return;
+
+   double hi = iHigh(_Symbol, SignalTF, 1);
+   double lo = iLow(_Symbol, SignalTF, 1);
+   double cl = iClose(_Symbol, SignalTF, 1);
+
+   if(hi <= 0 || lo <= 0 || cl <= 0)
+      return;
+
+   if(reentryDir == 1)
+     {
+      bool trendUp = (s[0] < f[0]) && (e[0] > f[0]);
+      bool above   = ReentryFullCandle ? (lo > e[0]) : (cl > e[0]);
+
+      if(trendUp && above && OpenPosition(true, "EMA13 re-entry BUY"))
+         reentryDir = 0;
+     }
+   else
+     {
+      bool trendDown = (s[0] > f[0]) && (e[0] < f[0]);
+      bool below     = ReentryFullCandle ? (hi < e[0]) : (cl < e[0]);
+
+      if(trendDown && below && OpenPosition(false, "EMA13 re-entry SELL"))
+         reentryDir = 0;
      }
   }
 
