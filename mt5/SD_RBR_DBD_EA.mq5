@@ -1,21 +1,25 @@
 //+------------------------------------------------------------------+
 //|                                               SD_RBR_DBD_EA.mq5  |
-//|  EA Supply & Demand + Panel kontrol                              |
-//|   - Base dari Drop-Base-Drop (DBD) = zona SELL  -> Ceiling        |
-//|   - Base dari Rally-Base-Rally (RBR) = zona BUY  -> Floor         |
-//|   - Entry  = X% (default 25%) dari Ceiling / Floor                |
-//|   - TP     = garis tengah (default 50%)                           |
-//|   - Cut Loss (CL) = X% (default 7.5%) di luar Ceiling / Floor     |
-//|   - Stoploss (SL broker) = X% (default 33.5%) di luar C / F       |
-//|  Panel: mode lot % RISK / PIPS / FIXED, jumlah layer, pengali     |
+//|  EA Scalping PAC (Pivot And Control) - Supply & Demand            |
+//|   - Control = base RBR (lantai / Floor, BUY) & DBD (atap /        |
+//|     Ceiling, SELL). Wick base ikut dihitung.                      |
+//|   - Pivot  = pantulan V / A yang menyentuh control                |
+//|   - Area Sell / Buy = 25% dari Ceiling / Floor, TP = 50% (tengah) |
+//|   - Cut Loss = buffer 30% lebar area di luar distal (= 7.5% range)|
+//|     dieksekusi jika body candle close menembus (TF zona)          |
+//|   - Stoploss broker = pengaman (33.5% range = 1.34x lebar area)   |
+//|   - Zona original vs reaction, zona gugur jika distal tersentuh,  |
+//|     maksimal 3x sentuhan, cari zona M1 -> M2 -> M3 -> M5,         |
+//|     mode trending (satu sisi, TP 1:1), TP opposing zone,          |
+//|     batas lebar area, lot "ketahanan 5000 pips".                  |
+//|  Panel: mode lot % RISK / PIPS / FIXED / TAHAN, layer, pengali    |
 //|  lot per layer, Floor/Ceiling auto atau manual, tombol manual     |
-//|  Buy Limit / Sell Limit, Close All, Delete PO, Running Trades,    |
-//|  daftar berita high impact (WIB) + filter berita untuk AUTO.      |
+//|  Buy / Sell Limit, Close All, Delete PO, Running Trades, berita.  |
 //+------------------------------------------------------------------+
 #property copyright   "SD Zone EA"
-#property version     "2.20"
-#property description "Deteksi zona RBR (Buy) dan DBD (Sell), Buy/Sell Limit berlapis otomatis atau manual,"
-#property description "TP di garis tengah, Cut Loss & Stoploss, dengan panel kontrol di chart."
+#property version     "3.00"
+#property description "Scalping PAC (Pivot And Control): zona RBR (Buy) dan DBD (Sell), Buy/Sell Limit berlapis,"
+#property description "TP di garis tengah / opposing zone, Cut Loss buffer 30% & Stoploss pengaman, panel kontrol."
 
 #include <Trade/Trade.mqh>
 
@@ -26,12 +30,13 @@ enum ENUM_LOT_MODE
   {
    LOT_RISK  = 0, // % Risk (total semua layer sampai Stoploss)
    LOT_PIPS  = 1, // $ per pip (layer dengan pengali 1)
-   LOT_FIXED = 2  // Lot tetap (layer dengan pengali 1)
+   LOT_FIXED = 2, // Lot tetap (layer dengan pengali 1)
+   LOT_DUR   = 3  // Ketahanan pips per layer (lot = balance / (pips x nilai pip))
   };
 
 enum ENUM_CL_MODE
   {
-   CL_CANDLE_CLOSE = 0, // CL: tutup posisi jika candle close melewati garis CL
+   CL_CANDLE_CLOSE = 0, // CL: tutup posisi jika body candle close melewati garis CL
    CL_TOUCH        = 1, // CL: tutup posisi saat harga menyentuh garis CL
    CL_AS_SL        = 2  // CL dipakai sebagai SL broker (garis Stoploss diabaikan)
   };
@@ -42,38 +47,79 @@ enum ENUM_ZONE_PICK
    PICK_NEAREST     = 1  // Zona terdekat dari harga
   };
 
+enum ENUM_TP_MODE
+  {
+   TP_MIDDLE   = 0, // TP di tengah (Final Target)
+   TP_OPPOSING = 1  // TP sebelum opposing zone terdekat (jika ada), selain itu tengah
+  };
+
+enum ENUM_WIDE_MODE
+  {
+   WIDE_SKIP = 0, // Area terlalu lebar: tidak diambil
+   WIDE_HALF = 1  // Area terlalu lebar: ambil setengah area yang lebih dalam saja
+  };
+
+enum ENUM_TOUCH_MODE
+  {
+   TOUCH_SKIP  = 0, // Sudah X kali sentuhan: tidak entry lagi
+   TOUCH_LAST2 = 1  // Sudah X kali sentuhan: hanya 2 layer terakhir, lot lebih kecil
+  };
+
 //+------------------------------------------------------------------+
 //| Input                                                            |
 //+------------------------------------------------------------------+
 input group "=== Umum ==="
 input long            InpMagic            = 250611;       // Magic number
 input string          InpComment          = "SDZ";        // Prefix komentar order
-input ENUM_TIMEFRAMES InpTF               = PERIOD_M1;    // Timeframe deteksi zona
 input bool            InpAutoTrade        = true;         // AUTO ON saat EA dipasang
 
-input group "=== Deteksi Pola RBR / DBD ==="
-input int             InpLookback         = 300;          // Jumlah bar yang dipindai
+input group "=== PAC: Timeframe ==="
+input string          InpTFList           = "M1,M2,M3,M5"; // Urutan TF pencarian zona (dahulukan M1, naik s/d M5)
+input double          InpNearMaxPips      = 0;            // Area dianggap "dekat" jika jarak harga ke Entry <= X pips (0 = off)
+input bool            InpTrendSingleSide  = true;         // Trending: jika atap/lantai tidak ada, entry searah saja (TP 1:1)
+
+input group "=== PAC: Deteksi Control (Base RBR / DBD) ==="
+input int             InpLookback         = 1500;         // Jumlah bar yang dipindai per TF
+input int             InpZoneMaxDays      = 1;            // Umur zona: hari ini + X hari ke belakang (0 = tanpa batas)
+input int             InpMaxZoneAgeBars   = 0;            // Umur zona maksimal (bar, 0 = tanpa batas)
 input int             InpATRPeriod        = 14;           // Periode ATR
-input double          InpLegBodyATR       = 1.0;          // Leg: body minimal (x ATR)
-input double          InpLegBodyRatio     = 0.55;         // Leg: body/range candle minimal (0-1)
 input int             InpBaseMin          = 1;            // Base: jumlah candle minimal
-input int             InpBaseMax          = 5;            // Base: jumlah candle maksimal
+input int             InpBaseMax          = 6;            // Base: jumlah candle maksimal (zig-zag)
 input double          InpBaseBodyRatio    = 0.5;          // Base: body/range candle maksimal (0-1)
 input double          InpBaseBodyATR      = 0.5;          // Base: body maksimal (x ATR)
 input double          InpBaseMaxHeightATR = 0.0;          // Base: tinggi zona maksimal (x ATR, 0 = off)
+input double          InpLegBodyATR       = 0.8;          // Leg-out: body candle pertama minimal (x ATR)
+input double          InpLegBodyRatio     = 0.55;         // Leg-out: body/range candle pertama minimal (0-1)
+input int             InpLegMaxBars       = 3;            // Leg (rally/drop): jumlah candle maksimal
+input double          InpLegOutATR        = 1.0;          // Leg-out: close menjauh dari base minimal (x ATR)
+input double          InpLegInATR         = 1.0;          // Leg-in: gerakan menuju base minimal (x ATR)
 input bool            InpRequireBreakout  = true;         // Leg-out harus close di luar base
-input bool            InpAllowReversal    = false;        // Ikutkan DBR (demand) & RBD (supply)
-input bool            InpRequireFresh     = true;         // Zona baru harus fresh (belum disentuh)
-input int             InpMaxZoneAgeBars   = 0;            // Umur zona maksimal (bar, 0 = tanpa batas)
-input ENUM_ZONE_PICK  InpZonePick         = PICK_MOST_RECENT; // Cara memilih zona
-input bool            InpUpdateBetterZone = true;         // Ganti zona jika ada yang lebih baru/dekat (tanpa posisi)
+input bool            InpAllowReaction    = false;        // Ikutkan zona reaction DBR / RBD (agresif)
+input bool            InpPreferPivot      = true;         // Banyak zona: utamakan yang sudah ada pivotnya
+input bool            InpRequirePivot     = false;        // Hanya zona yang sudah terbukti menghasilkan pivot
+input double          InpMergeGapATR      = 0.5;          // Zona berdekatan digabung jika celah <= X ATR (0 = off)
+input ENUM_ZONE_PICK  InpZonePick         = PICK_NEAREST; // Cara memilih zona
+input bool            InpUpdateBetterZone = true;         // Update atap/lantai ke zona terbaru (tanpa posisi), ganti pending
+
+input group "=== PAC: Area & Sentuhan ==="
+input double          InpAreaWidePips     = 100;          // Area lebar (pips): lot dikecilkan (0 = off)
+input double          InpWideLotFactor    = 0.5;          // Pengali lot jika area lebar
+input double          InpAreaMaxPips      = 200;          // Area terlalu lebar (pips, 0 = off)
+input double          InpAreaMaxDATRPct   = 20;           // Area terlalu lebar jika > X% ATR Daily (0 = off)
+input ENUM_WIDE_MODE  InpTooWideMode      = WIDE_SKIP;    // Tindakan jika area terlalu lebar
+input int             InpMaxTouches       = 3;            // Maksimal sentuhan (pantulan) area (0 = tanpa batas)
+input ENUM_TOUCH_MODE InpTouchMode        = TOUCH_SKIP;   // Tindakan jika sentuhan sudah maksimal
+input double          InpLast2LotFactor   = 0.5;          // Pengali lot untuk mode 2 layer terakhir
+input bool            InpReuseZone        = true;         // Setelah TP, pasang lagi di zona yang sama (re-entry)
 
 input group "=== Level (% dari Range Ceiling - Floor) ==="
 input double          InpEntryZonePct     = 25.0;         // Entry: jarak dari Ceiling/Floor (%)
 input double          InpTPPct            = 50.0;         // TP: posisi dari Floor (%)
-input double          InpCLPct            = 7.5;          // Cut Loss: di luar Ceiling/Floor (%)
-input double          InpSLPct            = 33.5;         // Stoploss: di luar Ceiling/Floor (%)
+input double          InpCLPct            = 7.5;          // Cut Loss (buffer): di luar Ceiling/Floor (%) (= 30% lebar area)
+input double          InpSLPct            = 33.5;         // Stoploss pengaman: di luar Ceiling/Floor (%)
 input ENUM_CL_MODE    InpCLMode           = CL_CANDLE_CLOSE; // Cara kerja Cut Loss
+input ENUM_TP_MODE    InpTPMode           = TP_MIDDLE;    // Target TP
+input double          InpOppOffsetPips    = 2;            // TP opposing: jarak sebelum opposing zone (pips)
 input double          InpSLExtra          = 0.0;          // Tambahan jarak Stoploss (harga)
 input double          InpMinRange         = 3.0;          // Range minimal Ceiling-Floor (harga, untuk level auto)
 input double          InpMaxRange         = 0.0;          // Range maksimal (harga, 0 = tanpa batas)
@@ -82,22 +128,23 @@ input double          InpMinTPDistance    = 1.0;          // Jarak minimal Entry
 input group "=== Layer & Lot (nilai awal panel) ==="
 input bool            InpTradeSell        = true;         // AUTO: pasang Sell Limit (zona DBD)
 input bool            InpTradeBuy         = true;         // AUTO: pasang Buy Limit (zona RBR)
-input int             InpLayers           = 7;            // Jumlah layer per sisi (1-20)
-input string          InpMultList         = "1,1,1,2,2,3,3"; // Pengali lot per layer (dipisah koma)
+input int             InpLayers           = 5;            // Jumlah layer per sisi (1-20, PAC: 3-6)
+input string          InpMultList         = "1";          // Pengali lot per layer (dipisah koma, contoh 1,1,1,2)
 input double          InpLayerCoverPct    = 100.0;        // Sebaran layer di area entry (%, 100 = sampai Ceiling/Floor)
-input ENUM_LOT_MODE   InpLotMode          = LOT_FIXED;    // Mode lot
+input ENUM_LOT_MODE   InpLotMode          = LOT_DUR;      // Mode lot
 input double          InpFixedLot         = 0.01;         // FIXED: lot dasar
 input double          InpRiskPercent      = 2.0;          // % RISK: total risiko per sisi (% balance)
 input double          InpMoneyPerPip      = 1.0;          // PIPS: nilai $ per pip
+input double          InpDurPips          = 5000;         // TAHAN: ketahanan pips per layer (balance / 50.000 = lot)
 input double          InpPipSize          = 0.10;         // Ukuran 1 pip (harga, XAUUSD umumnya 0.10)
 input double          InpMaxLot           = 5.0;          // Lot maksimal per order
 
 input group "=== Manajemen Order ==="
-input bool            InpDeleteSideOnClose = true;        // Hapus pending sisi yang sama setelah posisinya tertutup
+input bool            InpDeleteSideOnClose = true;        // Hapus pending sisi yang sama setelah posisinya tertutup (rugi / manual)
 input bool            InpCancelAllOnSL     = true;        // Jika CL / SL kena, hapus semua pending (dua sisi)
 input int             InpPendingExpiryMin  = 0;           // Kedaluwarsa pending (menit, 0 = tidak)
 input int             InpDeviationPoints   = 50;          // Deviasi harga (points)
-input bool            InpTPShiftEnable     = true;        // Pindahkan TP ke garis Entry jika layer terakhir terisi
+input bool            InpTPShiftEnable     = true;        // Layer terakhir terisi: TP semua posisi pindah ke proximal (Entry)
 input int             InpTPShiftMinLayers  = 3;           // Aturan pindah TP berlaku jika jumlah layer lebih dari X
 
 input group "=== Filter (AUTO) ==="
@@ -167,23 +214,36 @@ input color           InpLayerColor        = clrDarkCyan; // Warna garis layer
 //+------------------------------------------------------------------+
 struct SZone
   {
-   bool     valid;
-   int      dir;      // -1 = supply (DBD), +1 = demand (RBR)
-   datetime tStart;   // waktu candle base pertama (tertua)
-   datetime tForm;    // waktu candle leg-out (ID zona)
-   double   hi;       // high tertinggi base (wick ikut dihitung)
-   double   lo;       // low terendah base (wick ikut dihitung)
+   bool            valid;
+   int             dir;      // -1 = supply (DBD / atap), +1 = demand (RBR / lantai)
+   ENUM_TIMEFRAMES tf;       // timeframe tempat zona ditemukan
+   datetime        tStart;   // waktu candle base pertama (tertua)
+   datetime        tForm;    // waktu candle leg-out pertama (ID zona)
+   datetime        tAfter;   // waktu bar pertama setelah leg-out (awal cek gugur / sentuhan)
+   double          hi;       // high tertinggi base (wick ikut dihitung)
+   double          lo;       // low terendah base (wick ikut dihitung)
+   bool            orig;     // true = original (RBR / DBD), false = reaction (DBR / RBD)
+   int             piv;      // jumlah pivot yang sudah menyentuh control
   };
 
 CTrade   trade;
-int      g_atrHandle   = INVALID_HANDLE;
+ENUM_TIMEFRAMES g_tfs[];          // daftar TF pencarian (urut naik)
+int      g_atrH[];                // handle ATR per TF
+double   g_tfATR[];               // ATR terakhir per TF
+int      g_atrD1       = INVALID_HANDLE;
 datetime g_lastBarTime = 0;
 bool     g_newBar      = false;
 bool     g_forceDetect = true;
+bool     g_needSelect  = true;
 datetime g_nextTry     = 0;
 
-SZone    g_candSup, g_candDem;    // kandidat deteksi terakhir
-SZone    g_sup, g_dem;            // zona auto yang sedang dipakai
+SZone    g_zones[];               // semua zona hidup hasil deteksi (semua TF)
+SZone    g_sup, g_dem;            // zona auto yang sedang dipakai (atap / lantai)
+ENUM_TIMEFRAMES g_zoneTF = PERIOD_M1;   // TF zona yang dipakai
+int      g_trendSide   = 0;       // hasil pilih zona: 0 = range normal, +1 = trending buy saja, -1 = trending sell saja
+int      g_trendEff    = 0;       // trend yang berlaku (0 bila Ceiling/Floor manual)
+bool     g_farAway     = false;   // zona ada tapi jauh dari harga
+bool     g_virtCeil    = false, g_virtFloor = false;
 
 //--- isian panel
 bool     g_autoOn       = true;
@@ -191,6 +251,7 @@ int      g_lotMode      = LOT_FIXED;
 double   g_lotFixed     = 0.01;
 double   g_riskPct      = 2.0;
 double   g_moneyPip     = 1.0;
+double   g_durPips      = 5000;
 int      g_layers       = 7;
 string   g_multStr      = "1";
 double   g_mult[MAX_LAYERS];
@@ -205,7 +266,18 @@ bool     g_haveCeil = false, g_haveFloor = false;
 bool     g_lvBasic  = false;   // level bisa dihitung
 bool     g_lvValid  = false;   // level lolos semua syarat (untuk AUTO)
 double   g_ceiling = 0, g_floor = 0, g_range = 0;
-double   g_areaSell = 0, g_areaBuy = 0, g_tp = 0;
+double   g_areaSell = 0, g_areaBuy = 0, g_tpMid = 0, g_tpSell = 0, g_tpBuy = 0;
+double   g_areaW = 0;                 // lebar area entry (harga)
+bool     g_halfDeep = false;          // area terlalu lebar: hanya setengah yang lebih dalam
+bool     g_tooWide  = false;
+double   g_wideLotF = 1.0;            // pengali lot area lebar
+bool     g_oppSell = false, g_oppBuy = false;   // TP dari opposing zone
+int      g_touchSell = 0, g_touchBuy = 0;       // jumlah pantulan di area
+string   g_touchKeyS = "", g_touchKeyB = "";
+bool     g_blockSell = false, g_blockBuy = false;   // sentuhan maksimal (mode SKIP)
+bool     g_lim2Sell = false, g_lim2Buy = false;     // sentuhan maksimal (mode 2 layer terakhir)
+bool     g_lim2SellPrev = false, g_lim2BuyPrev = false;
+double   g_clRiskPct = 0;             // potensi rugi di CL (% balance) jika semua layer terisi
 double   g_clSell = 0, g_clBuy = 0, g_slSell = 0, g_slBuy = 0;
 double   g_sellPx[MAX_LAYERS], g_buyPx[MAX_LAYERS], g_sellLot[MAX_LAYERS], g_buyLot[MAX_LAYERS];
 bool     g_lotsOk  = false;
@@ -216,6 +288,9 @@ string   g_status  = "";
 string   g_placedSig = "";
 bool     g_sellPlaced[MAX_LAYERS], g_buyPlaced[MAX_LAYERS];
 double   g_placedClSell = 0, g_placedClBuy = 0;
+ENUM_TIMEFRAMES g_placedTF = PERIOD_M1;   // TF manajemen (CL) untuk posisi yang terpasang
+datetime g_clBarTime = 0;
+bool     g_userCloseS = false, g_userCloseB = false;
 datetime g_usedSup[], g_usedDem[];
 bool     g_evtSell = false, g_evtBuy = false, g_evtSellSL = false, g_evtBuySL = false;
 bool     g_clHitSell = false, g_clHitBuy = false;
@@ -266,7 +341,65 @@ string SYM_MID()  { return U(0x00B7); }
 
 void ZoneReset(SZone &z)
   {
-   z.valid = false; z.dir = 0; z.tStart = 0; z.tForm = 0; z.hi = 0; z.lo = 0;
+   z.valid = false; z.dir = 0; z.tf = PERIOD_M1; z.tStart = 0; z.tForm = 0; z.tAfter = 0;
+   z.hi = 0; z.lo = 0; z.orig = true; z.piv = 0;
+  }
+
+string TFName(const ENUM_TIMEFRAMES tf) { return StringSubstr(EnumToString(tf), 7); }
+
+double PipSz() { return (InpPipSize > 0) ? InpPipSize : 10 * _Point; }
+
+ENUM_TIMEFRAMES TFFromStr(string t)
+  {
+   StringToUpper(t);
+   StringTrimLeft(t);
+   StringTrimRight(t);
+   if(t == "M1")  return PERIOD_M1;
+   if(t == "M2")  return PERIOD_M2;
+   if(t == "M3")  return PERIOD_M3;
+   if(t == "M4")  return PERIOD_M4;
+   if(t == "M5")  return PERIOD_M5;
+   if(t == "M6")  return PERIOD_M6;
+   if(t == "M10") return PERIOD_M10;
+   if(t == "M12") return PERIOD_M12;
+   if(t == "M15") return PERIOD_M15;
+   if(t == "M20") return PERIOD_M20;
+   if(t == "M30") return PERIOD_M30;
+   if(t == "H1")  return PERIOD_H1;
+   if(t == "H4")  return PERIOD_H4;
+   return PERIOD_CURRENT;
+  }
+
+//--- daftar TF dari input, urut dari yang terkecil
+bool ParseTFList()
+  {
+   ArrayResize(g_tfs, 0);
+   string parts[];
+   int n = StringSplit(InpTFList, ',', parts);
+   for(int i = 0; i < n; i++)
+     {
+      ENUM_TIMEFRAMES tf = TFFromStr(parts[i]);
+      if(tf == PERIOD_CURRENT)
+         continue;
+      bool dup = false;
+      for(int k = 0; k < ArraySize(g_tfs); k++)
+         if(g_tfs[k] == tf)
+            dup = true;
+      if(dup)
+         continue;
+      int m = ArraySize(g_tfs);
+      ArrayResize(g_tfs, m + 1);
+      g_tfs[m] = tf;
+     }
+   int m = ArraySize(g_tfs);
+   for(int i = 1; i < m; i++)
+      for(int j = i; j > 0 && PeriodSeconds(g_tfs[j]) < PeriodSeconds(g_tfs[j - 1]); j--)
+        {
+         ENUM_TIMEFRAMES t = g_tfs[j];
+         g_tfs[j] = g_tfs[j - 1];
+         g_tfs[j - 1] = t;
+        }
+   return (m > 0);
   }
 
 string P(const double v) { return DoubleToString(v, _Digits); }
@@ -402,7 +535,7 @@ bool IsBase(const MqlRates &r, const double atr)
   }
 
 //+------------------------------------------------------------------+
-//| Zona terpakai                                                    |
+//| Zona terpakai (setelah CL / SL / distal terisi)                  |
 //+------------------------------------------------------------------+
 bool IsUsed(const int dir, const datetime t)
   {
@@ -443,202 +576,205 @@ double ZoneDistance(const SZone &z)
   {
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   return (z.dir < 0) ? (z.hi - bid) : (ask - z.lo);
+   return (z.dir < 0) ? (z.lo - ask) : (bid - z.hi);
   }
 
-bool IsBetter(const SZone &cand, const SZone &cur)
+//--- batas umur zona: awal hari (D1) ke-X ke belakang
+datetime ZoneMinTime()
   {
-   if(!cand.valid)
-      return false;
-   if(!cur.valid)
-      return true;
-   if(cand.tForm == cur.tForm)
-      return false;
-   if(InpZonePick == PICK_NEAREST)
-      return ZoneDistance(cand) < ZoneDistance(cur);
-   return cand.tForm > cur.tForm;
+   if(InpZoneMaxDays <= 0)
+      return 0;
+   datetime t = iTime(_Symbol, PERIOD_D1, InpZoneMaxDays);
+   return (t > 0) ? t : 0;
   }
 
 //+------------------------------------------------------------------+
-//| Deteksi zona RBR / DBD                                           |
+//| Deteksi control PAC pada satu TF                                 |
+//|  base  = beberapa candle kecil / zig-zag (wick ikut dihitung)    |
+//|  leg   = rally / drop 1..InpLegMaxBars candle                    |
+//|  original = leg-in searah leg-out (RBR / DBD)                    |
+//|  reaction = leg-in berlawanan (DBR / RBD), hanya mode agresif    |
+//|  gugur    = distal (Ceiling / Floor) sudah tersentuh harga       |
+//|  pivot    = harga kembali menyentuh control lalu memantul        |
 //+------------------------------------------------------------------+
-bool DetectZones(SZone &sup, SZone &dem)
+bool DetectTF(const int ti)
   {
-   ZoneReset(sup);
-   ZoneReset(dem);
-
-   int need = InpLookback + InpBaseMax + 3;
+   ENUM_TIMEFRAMES tf = g_tfs[ti];
+   int need = InpLookback + InpBaseMax + InpLegMaxBars + 5;
    MqlRates r[];
    double   atr[];
-   ArraySetAsSeries(r, true);
-   ArraySetAsSeries(atr, true);
+   ArraySetAsSeries(r, false);
+   ArraySetAsSeries(atr, false);
 
-   int n = CopyRates(_Symbol, InpTF, 0, need, r);
-   if(n < InpBaseMax + 5)
+   int n = CopyRates(_Symbol, tf, 0, need, r);
+   if(n < InpBaseMax + 2 * InpLegMaxBars + 5)
       return false;
-   if(BarsCalculated(g_atrHandle) < n)
+   if(BarsCalculated(g_atrH[ti]) < n)
       return false;
-   if(CopyBuffer(g_atrHandle, 0, 0, n, atr) < n)
+   if(CopyBuffer(g_atrH[ti], 0, 0, n, atr) < n)
       return false;
 
+   int last = n - 2;                        // bar terakhir yang sudah close
+   g_tfATR[ti] = atr[last];
+   datetime tMin = ZoneMinTime();
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   int found = 0;
 
-   for(int o = 1; o <= InpLookback && o + 2 < n; o++)
+   for(int e = last - 1; e >= InpLegMaxBars + 1 && found < 300; e--)
      {
-      int outDir = 0;
-      if(IsLeg(r[o], atr[o], +1))
-         outDir = +1;
+      if(tMin > 0 && r[e].time < tMin)
+         break;
+      if(InpMaxZoneAgeBars > 0 && last - e > InpMaxZoneAgeBars)
+         break;
+      double a = atr[e];
+      if(a <= 0 || !IsBase(r[e], a))
+         continue;
+
+      //--- leg-out dimulai di e+1
+      int dir = 0;
+      if(IsLeg(r[e + 1], a, +1))
+         dir = +1;
       else
-         if(IsLeg(r[o], atr[o], -1))
-            outDir = -1;
+         if(IsLeg(r[e + 1], a, -1))
+            dir = -1;
          else
             continue;
 
-      int nb = 0;
-      while(nb < InpBaseMax && o + 1 + nb < n && IsBase(r[o + 1 + nb], atr[o + 1 + nb]))
-         nb++;
+      //--- base: mundur selama candle masih kecil (zig-zag)
+      int s = e;
+      while(e - s + 1 < InpBaseMax && s - 1 >= 1 && IsBase(r[s - 1], atr[s - 1]))
+         s--;
+      int nb = e - s + 1;
       if(nb < InpBaseMin)
          continue;
-
-      int li = o + nb + 1;
-      if(li >= n)
-         continue;
-      int inDir = 0;
-      if(IsLeg(r[li], atr[li], +1))
-         inDir = +1;
-      else
-         if(IsLeg(r[li], atr[li], -1))
-            inDir = -1;
-         else
-            continue;
-
-      int ztype = 0;
-      if(inDir == +1 && outDir == +1)
-         ztype = +1;                                   // RBR
-      else
-         if(inDir == -1 && outDir == -1)
-            ztype = -1;                                // DBD
-         else
-            if(InpAllowReversal && inDir == -1 && outDir == +1)
-               ztype = +1;                             // DBR
-            else
-               if(InpAllowReversal && inDir == +1 && outDir == -1)
-                  ztype = -1;                          // RBD
-               else
-                  continue;
-
-      if(InpZonePick == PICK_MOST_RECENT)
-        {
-         if(ztype < 0 && sup.valid)
-            continue;
-         if(ztype > 0 && dem.valid)
-            continue;
-        }
-      if(InpMaxZoneAgeBars > 0 && o > InpMaxZoneAgeBars)
-         continue;
-
-      double hi = r[o + 1].high, lo = r[o + 1].low;
-      for(int k = o + 1; k <= o + nb; k++)
+      double hi = r[s].high, lo = r[s].low;
+      for(int k = s; k <= e; k++)
         {
          hi = MathMax(hi, r[k].high);
          lo = MathMin(lo, r[k].low);
         }
-      if(InpBaseMaxHeightATR > 0 && (hi - lo) > InpBaseMaxHeightATR * atr[o + 1])
+      if(InpBaseMaxHeightATR > 0 && (hi - lo) > InpBaseMaxHeightATR * a)
          continue;
 
-      if(InpRequireBreakout)
+      //--- leg-out: close terjauh dari base dalam InpLegMaxBars candle
+      int le = MathMin(last, e + InpLegMaxBars);
+      double best = -DBL_MAX;
+      int legEnd = e + 1;
+      for(int k = e + 1; k <= le; k++)
         {
-         if(ztype > 0 && r[o].close <= hi)
-            continue;
-         if(ztype < 0 && r[o].close >= lo)
-            continue;
+         double mv = (dir > 0) ? r[k].close - hi : lo - r[k].close;
+         if(mv > best)
+           { best = mv; legEnd = k; }
         }
+      if(InpRequireBreakout && best <= 0)
+         continue;
+      if(best < InpLegOutATR * a)
+         continue;
 
-      bool broken = false, touched = false;
-      for(int j = o - 1; j >= 0; j--)
+      //--- leg-in: dari mana harga datang
+      int ls = MathMax(0, s - InpLegMaxBars);
+      if(ls >= s)
+         continue;
+      double mnLow = DBL_MAX, mxHigh = -DBL_MAX;
+      for(int k = ls; k < s; k++)
         {
-         if(ztype < 0)
+         mnLow  = MathMin(mnLow, r[k].low);
+         mxHigh = MathMax(mxHigh, r[k].high);
+        }
+      double up = lo - mnLow;      // datang dari bawah (rally)
+      double dn = mxHigh - hi;     // datang dari atas (drop)
+      int inDir = 0;
+      if(up >= InpLegInATR * a && up > dn)
+         inDir = +1;
+      else
+         if(dn >= InpLegInATR * a && dn > up)
+            inDir = -1;
+         else
+            continue;
+
+      //--- setelah leg-out: cek distal tersentuh (gugur) & hitung pivot
+      bool dead = false, armed = false, inside = false;
+      int  piv = 0;
+      for(int j = legEnd + 1; j < n; j++)
+        {
+         if(dir < 0 ? (r[j].high >= hi) : (r[j].low <= lo))
+           { dead = true; break; }
+         if(j > last)
+            break;                           // bar berjalan: hanya untuk cek gugur
+         bool in = (dir < 0) ? (r[j].high >= lo) : (r[j].low <= hi);
+         if(!in)
            {
-            if(r[j].high > hi)
-              { broken = true; break; }
-            if(r[j].high >= lo)
-               touched = true;
+            if(inside)
+               piv++;
+            inside = false;
+            armed  = true;
            }
          else
-           {
-            if(r[j].low < lo)
-              { broken = true; break; }
-            if(r[j].low <= hi)
-               touched = true;
-           }
+            if(armed)
+               inside = true;
         }
-      if(broken)
+      if(dead)
          continue;
-      if(InpRequireFresh && touched)
+      if(dir < 0 && hi <= ask)
          continue;
-
-      if(ztype < 0 && hi <= ask)
-         continue;
-      if(ztype > 0 && lo >= bid)
-         continue;
-      if(IsUsed(ztype, r[o].time))
+      if(dir > 0 && lo >= bid)
          continue;
 
       SZone z;
       z.valid  = true;
-      z.dir    = ztype;
-      z.tStart = r[o + nb].time;
-      z.tForm  = r[o].time;
+      z.dir    = dir;
+      z.tf     = tf;
+      z.tStart = r[s].time;
+      z.tForm  = r[e + 1].time;
+      z.tAfter = (legEnd + 1 < n) ? r[legEnd + 1].time : r[n - 1].time;
       z.hi     = hi;
       z.lo     = lo;
-
-      if(ztype < 0)
-        {
-         if(!sup.valid || (InpZonePick == PICK_NEAREST && ZoneDistance(z) < ZoneDistance(sup)))
-            sup = z;
-        }
-      else
-        {
-         if(!dem.valid || (InpZonePick == PICK_NEAREST && ZoneDistance(z) < ZoneDistance(dem)))
-            dem = z;
-        }
-      if(InpZonePick == PICK_MOST_RECENT && sup.valid && dem.valid)
-         break;
+      z.orig   = (inDir == dir);
+      z.piv    = piv;
+      int m = ArraySize(g_zones);
+      ArrayResize(g_zones, m + 1, 64);
+      g_zones[m] = z;
+      found++;
      }
    return true;
   }
 
+bool DetectAll()
+  {
+   ArrayResize(g_zones, 0, 64);
+   for(int ti = 0; ti < ArraySize(g_tfs); ti++)
+      if(!DetectTF(ti))
+         return false;
+   return true;
+  }
+
+//--- zona masih hidup: distal belum tersentuh sejak leg-out
 bool ZoneAlive(const SZone &z)
   {
    if(!z.valid)
       return false;
    if(IsUsed(z.dir, z.tForm))
       return false;
-   int sh = iBarShift(_Symbol, InpTF, z.tForm, false);
+   int sh = iBarShift(_Symbol, z.tf, z.tAfter, false);
    if(sh < 0)
       return false;
-   if(InpMaxZoneAgeBars > 0 && sh > InpMaxZoneAgeBars)
-      return false;
-   if(sh >= 1)
+   if(z.dir < 0)
      {
-      if(z.dir < 0)
-        {
-         int idx = iHighest(_Symbol, InpTF, MODE_HIGH, sh, 0);
-         if(idx >= 0 && iHigh(_Symbol, InpTF, idx) > z.hi)
-            return false;
-        }
-      else
-        {
-         int idx = iLowest(_Symbol, InpTF, MODE_LOW, sh, 0);
-         if(idx >= 0 && iLow(_Symbol, InpTF, idx) < z.lo)
-            return false;
-        }
+      int idx = iHighest(_Symbol, z.tf, MODE_HIGH, sh + 1, 0);
+      if(idx >= 0 && iHigh(_Symbol, z.tf, idx) >= z.hi)
+         return false;
+      if(SymbolInfoDouble(_Symbol, SYMBOL_BID) >= z.hi)
+         return false;
      }
-   if(z.dir < 0 && SymbolInfoDouble(_Symbol, SYMBOL_BID) > z.hi)
-      return false;
-   if(z.dir > 0 && SymbolInfoDouble(_Symbol, SYMBOL_ASK) < z.lo)
-      return false;
+   else
+     {
+      int idx = iLowest(_Symbol, z.tf, MODE_LOW, sh + 1, 0);
+      if(idx >= 0 && iLow(_Symbol, z.tf, idx) <= z.lo)
+         return false;
+      if(SymbolInfoDouble(_Symbol, SYMBOL_ASK) <= z.lo)
+         return false;
+     }
    return true;
   }
 
@@ -659,43 +795,275 @@ bool RangeOK(const double c, const double f)
    return true;
   }
 
-//--- pilih zona auto (dipanggil hanya saat tidak ada posisi)
+double DailyATR()
+  {
+   if(g_atrD1 == INVALID_HANDLE)
+      return 0;
+   double v[];
+   if(CopyBuffer(g_atrD1, 0, 1, 1, v) < 1)
+      return 0;
+   return v[0];
+  }
+
+//--- area entry (25%) terlalu lebar? (> X pips atau > X% ATR Daily)
+bool AreaTooWide(const double areaW)
+  {
+   if(InpAreaMaxPips > 0 && areaW / PipSz() > InpAreaMaxPips)
+      return true;
+   double d = DailyATR();
+   if(InpAreaMaxDATRPct > 0 && d > 0 && areaW > d * InpAreaMaxDATRPct / 100.0)
+      return true;
+   return false;
+  }
+
+bool PairOK(const double c, const double f)
+  {
+   if(c <= 0 || f <= 0 || c <= f)
+      return false;
+   if(!RangeOK(c, f))
+      return false;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(bid >= c || ask <= f)
+      return false;
+   if(InpTooWideMode == WIDE_SKIP && AreaTooWide((c - f) * g_entryPct / 100.0))
+      return false;
+   return true;
+  }
+
+bool IsNear(const double c, const double f)
+  {
+   if(InpNearMaxPips <= 0)
+      return true;
+   double depth = (c - f) * g_entryPct / 100.0;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double dS = MathMax(0.0, (c - depth) - ask);
+   double dB = MathMax(0.0, bid - (f + depth));
+   return (MathMin(dS, dB) / PipSz() <= InpNearMaxPips);
+  }
+
+//--- pilih control satu sisi pada TF ke-ti (+ gabungkan zona yang berdekatan)
+bool PickSide(const int ti, const int dir, SZone &out)
+  {
+   ZoneReset(out);
+   ENUM_TIMEFRAMES tf = g_tfs[ti];
+   int n = ArraySize(g_zones);
+   bool anyPiv = false;
+   for(int k = 0; k < n; k++)
+     {
+      if(g_zones[k].tf != tf || g_zones[k].dir != dir)
+         continue;
+      if(!g_zones[k].orig && !InpAllowReaction)
+         continue;
+      if(IsUsed(dir, g_zones[k].tForm))
+         continue;
+      if(g_zones[k].piv > 0)
+         anyPiv = true;
+     }
+   bool needPiv = InpRequirePivot || (InpPreferPivot && anyPiv);
+
+   int best = -1;
+   for(int k = 0; k < n; k++)
+     {
+      if(g_zones[k].tf != tf || g_zones[k].dir != dir)
+         continue;
+      if(!g_zones[k].orig && !InpAllowReaction)
+         continue;
+      if(IsUsed(dir, g_zones[k].tForm))
+         continue;
+      if(needPiv && g_zones[k].piv <= 0)
+         continue;
+      if(dir < 0 && g_zones[k].hi <= SymbolInfoDouble(_Symbol, SYMBOL_ASK))
+         continue;
+      if(dir > 0 && g_zones[k].lo >= SymbolInfoDouble(_Symbol, SYMBOL_BID))
+         continue;
+      if(best < 0)
+        { best = k; continue; }
+      if(InpZonePick == PICK_NEAREST)
+        {
+         if(ZoneDistance(g_zones[k]) < ZoneDistance(g_zones[best]))
+            best = k;
+        }
+      else
+         if(g_zones[k].tForm > g_zones[best].tForm)
+            best = k;
+     }
+   if(best < 0)
+      return false;
+   out = g_zones[best];
+
+   //--- zona yang berdekatan digabung (kalo deketan, gabungin)
+   double gap = InpMergeGapATR * g_tfATR[ti];
+   if(InpMergeGapATR > 0 && gap > 0)
+     {
+      bool changed = true;
+      bool used[];
+      ArrayResize(used, n);
+      ArrayInitialize(used, false);
+      used[best] = true;
+      while(changed)
+        {
+         changed = false;
+         for(int k = 0; k < n; k++)
+           {
+            if(used[k] || g_zones[k].tf != tf || g_zones[k].dir != dir)
+               continue;
+            if(!g_zones[k].orig && !InpAllowReaction)
+               continue;
+            if(IsUsed(dir, g_zones[k].tForm))
+               continue;
+            if(g_zones[k].lo > out.hi + gap || g_zones[k].hi < out.lo - gap)
+               continue;
+            used[k] = true;
+            changed = true;
+            if(dir < 0 && g_zones[k].hi > out.hi)
+               out.tAfter = g_zones[k].tAfter;   // distal baru
+            if(dir > 0 && g_zones[k].lo < out.lo)
+               out.tAfter = g_zones[k].tAfter;
+            out.hi     = MathMax(out.hi, g_zones[k].hi);
+            out.lo     = MathMin(out.lo, g_zones[k].lo);
+            if(g_zones[k].tStart < out.tStart)
+               out.tStart = g_zones[k].tStart;
+            out.piv    = MathMax(out.piv, g_zones[k].piv);
+           }
+        }
+     }
+   return true;
+  }
+
+//--- pilih pasangan atap (DBD) & lantai (RBR): M1 dulu, naik sampai TF terakhir
+void SelectPair()
+  {
+   SZone bs, bd, fs, fd;
+   ZoneReset(bs); ZoneReset(bd); ZoneReset(fs); ZoneReset(fd);
+   int bestTi = -1, firstTi = -1, trend = 0;
+   int nt = ArraySize(g_tfs);
+
+   for(int ti = 0; ti < nt; ti++)
+     {
+      SZone s, d;
+      bool hs = PickSide(ti, -1, s);
+      bool hd = PickSide(ti, +1, d);
+      double c = g_ceilManual  ? g_ceilManualPx  : (hs ? s.hi : 0);
+      double f = g_floorManual ? g_floorManualPx : (hd ? d.lo : 0);
+      if(!PairOK(c, f))
+         continue;
+      if(firstTi < 0)
+        { fs = s; fd = d; firstTi = ti; }
+      if(IsNear(c, f))
+        { bs = s; bd = d; bestTi = ti; break; }
+     }
+
+   bool near = true;
+   if(bestTi < 0 && firstTi >= 0)
+     { bs = fs; bd = fd; bestTi = firstTi; near = false; }
+
+   //--- trending: salah satu atap / lantai tidak ada -> entry searah saja
+   if(bestTi < 0 && InpTrendSingleSide && !g_ceilManual && !g_floorManual)
+     {
+      for(int ti = 0; ti < nt && bestTi < 0; ti++)
+        {
+         SZone s, d;
+         bool hs = PickSide(ti, -1, s);
+         bool hd = PickSide(ti, +1, d);
+         if(hs == hd)
+            continue;
+         SZone z;
+         if(hs)
+            z = s;
+         else
+            z = d;
+         double h = (z.hi - z.lo) * 100.0 / g_entryPct;
+         double c = hs ? z.hi : z.lo + h;
+         double f = hs ? z.hi - h : z.lo;
+         if(!PairOK(c, f))
+            continue;
+         if(hs)
+            bs = z;
+         else
+            bd = z;
+         bestTi = ti;
+         trend  = hs ? -1 : +1;
+         near   = IsNear(c, f);
+        }
+     }
+
+   if(bestTi < 0)
+     {
+      ZoneReset(g_sup);
+      ZoneReset(g_dem);
+      g_trendSide = 0;
+      g_farAway   = false;
+      return;
+     }
+   g_sup       = bs;
+   g_dem       = bd;
+   g_zoneTF    = g_tfs[bestTi];
+   g_trendSide = trend;
+   g_farAway   = !near;
+  }
+
+//--- deteksi & pilih zona auto (dipanggil hanya saat tidak ada posisi)
 void UpdateAutoZones()
   {
    bool supAlive = ZoneAlive(g_sup);
    bool demAlive = ZoneAlive(g_dem);
+   bool dead = (g_sup.valid && !supAlive) || (g_dem.valid && !demAlive);
 
-   if(g_newBar || g_forceDetect || (g_sup.valid && !supAlive) || (g_dem.valid && !demAlive))
+   if(g_newBar || g_forceDetect || dead)
      {
-      g_forceDetect = !DetectZones(g_candSup, g_candDem);
-      if(!g_forceDetect)
+      if(DetectAll())
+        {
+         g_forceDetect = false;
          g_detOK = true;
-     }
-
-   bool cs = g_candSup.valid && ZoneAlive(g_candSup);
-   bool cd = g_candDem.valid && ZoneAlive(g_candDem);
-
-   if(!demAlive)
-     {
-      if(cd)
-         g_dem = g_candDem;
+        }
       else
-         ZoneReset(g_dem);
+        {
+         g_forceDetect = true;
+         if(!g_detOK)
+            return;
+        }
+      g_needSelect = true;
      }
-   else
-      if(InpUpdateBetterZone && cd && IsBetter(g_candDem, g_dem) && RangeOK(EffCeil(), g_candDem.lo))
-         g_dem = g_candDem;
+   if(!g_needSelect)
+      return;
+   g_needSelect = false;
 
-   if(!supAlive)
+   //--- tanpa update: pertahankan pasangan selama masih hidup
+   if(!InpUpdateBetterZone && !dead && (g_sup.valid || g_dem.valid))
+      return;
+   SelectPair();
+  }
+
+//--- jumlah pantulan (kunjungan yang sudah selesai) ke garis area sejak 'from'
+int AreaTouches(const ENUM_TIMEFRAMES tf, const datetime from, const double level, const int side)
+  {
+   if(from <= 0 || level <= 0)
+      return 0;
+   int sh = iBarShift(_Symbol, tf, from, false);
+   if(sh < 1)
+      return 0;
+   MqlRates r[];
+   ArraySetAsSeries(r, false);
+   int n = CopyRates(_Symbol, tf, 1, sh, r);
+   bool armed = false, inside = false;
+   int cnt = 0;
+   for(int j = 0; j < n; j++)
      {
-      if(cs)
-         g_sup = g_candSup;
+      bool in = (side < 0) ? (r[j].high >= level) : (r[j].low <= level);
+      if(!in)
+        {
+         if(inside)
+            cnt++;
+         inside = false;
+         armed  = true;
+        }
       else
-         ZoneReset(g_sup);
+         if(armed)
+            inside = true;
      }
-   else
-      if(InpUpdateBetterZone && cs && IsBetter(g_candSup, g_sup) && RangeOK(g_candSup.hi, EffFloor()))
-         g_sup = g_candSup;
+   return cnt;
   }
 
 //+------------------------------------------------------------------+
@@ -721,36 +1089,48 @@ double HardSL(const int side)
    return (side < 0) ? g_slSell : g_slBuy;
   }
 
+double PipValuePerLot()
+  {
+   double tv = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double ts = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   return (ts > 0) ? tv * PipSz() / ts : 0;
+  }
+
 void CalcLots()
   {
-   g_lotsOk  = false;
-   g_lotWarn = false;
+   g_lotsOk    = false;
+   g_lotWarn   = false;
+   g_clRiskPct = 0;
    double baseS = 0, baseB = 0;
+   double pipVal = PipValuePerLot();
 
    if(g_lotMode == LOT_FIXED)
       baseS = baseB = g_lotFixed;
    else
       if(g_lotMode == LOT_PIPS)
-        {
-         double tv = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
-         double ts = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
-         double pipVal = (ts > 0) ? tv * InpPipSize / ts : 0;   // nilai 1 pip untuk 1 lot
          baseS = baseB = (pipVal > 0) ? g_moneyPip / pipVal : 0;
-        }
       else
-        {
-         if(!g_lvBasic)
-            return;
-         double risk = AccountInfoDouble(ACCOUNT_BALANCE) * g_riskPct / 100.0;
-         double sumS = 0, sumB = 0;
-         for(int i = 0; i < g_layers; i++)
+         if(g_lotMode == LOT_DUR)
+            baseS = baseB = (pipVal > 0 && g_durPips > 0) ? AccountInfoDouble(ACCOUNT_BALANCE) / (g_durPips * pipVal) : 0;
+         else
            {
-            sumS += g_mult[i] * LossPerLot(-1, g_sellPx[i], HardSL(-1));
-            sumB += g_mult[i] * LossPerLot(+1, g_buyPx[i], HardSL(+1));
+            if(!g_lvBasic)
+               return;
+            double risk = AccountInfoDouble(ACCOUNT_BALANCE) * g_riskPct / 100.0;
+            double sumS = 0, sumB = 0;
+            for(int i = 0; i < g_layers; i++)
+              {
+               sumS += g_mult[i] * LossPerLot(-1, g_sellPx[i], HardSL(-1));
+               sumB += g_mult[i] * LossPerLot(+1, g_buyPx[i], HardSL(+1));
+              }
+            baseS = (sumS > 0) ? risk / sumS : 0;
+            baseB = (sumB > 0) ? risk / sumB : 0;
            }
-         baseS = (sumS > 0) ? risk / sumS : 0;
-         baseB = (sumB > 0) ? risk / sumB : 0;
-        }
+   if(g_lotMode != LOT_RISK)
+     {
+      baseS *= g_wideLotF;      // area lebar: lot dikecilkan
+      baseB *= g_wideLotF;
+     }
 
    double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
    for(int i = 0; i < g_layers; i++)
@@ -761,6 +1141,80 @@ void CalcLots()
       g_buyLot[i]  = NormLot(baseB * g_mult[i]);
      }
    g_lotsOk = true;
+
+   //--- potensi rugi di garis CL jika semua layer terisi (% balance)
+   double bal = AccountInfoDouble(ACCOUNT_BALANCE);
+   if(g_lvBasic && bal > 0)
+     {
+      double sumS = 0, sumB = 0;
+      for(int i = 0; i < g_layers; i++)
+        {
+         sumS += g_sellLot[i] * LossPerLot(-1, g_sellPx[i], g_clSell);
+         sumB += g_buyLot[i]  * LossPerLot(+1, g_buyPx[i],  g_clBuy);
+        }
+      if(g_trendEff > 0)
+         sumS = 0;
+      if(g_trendEff < 0)
+         sumB = 0;
+      g_clRiskPct = 100.0 * MathMax(sumS, sumB) / bal;
+     }
+  }
+
+//--- TP sebelum opposing zone terdekat (zona lawan di antara Entry dan TP tengah, semua TF)
+void FindOpposing()
+  {
+   double off = InpOppOffsetPips * PipSz();
+   double bestS = 0, bestB = 0;
+   for(int k = 0; k < ArraySize(g_zones); k++)
+     {
+      if(g_zones[k].dir > 0)
+        {
+         double tp = g_zones[k].hi + off;
+         if(g_zones[k].hi < g_sellPx[0] && g_zones[k].hi > g_tpMid &&
+            g_sellPx[0] - tp >= InpMinTPDistance && tp > bestS)
+            bestS = tp;
+        }
+      else
+        {
+         double tp = g_zones[k].lo - off;
+         if(g_zones[k].lo > g_buyPx[0] && g_zones[k].lo < g_tpMid &&
+            tp - g_buyPx[0] >= InpMinTPDistance && (bestB == 0 || tp < bestB))
+            bestB = tp;
+        }
+     }
+   if(bestS > 0)
+     { g_tpSell = NormPrice(bestS); g_oppSell = true; }
+   if(bestB > 0)
+     { g_tpBuy = NormPrice(bestB); g_oppBuy = true; }
+  }
+
+//--- hitung pantulan di area (cache per bar)
+void UpdateTouches()
+  {
+   if(InpMaxTouches <= 0)
+     {
+      g_touchSell = g_touchBuy = 0;
+      g_blockSell = g_blockBuy = g_lim2Sell = g_lim2Buy = false;
+      return;
+     }
+   string ks = (g_sup.valid && !g_ceilManual)  ? StringFormat("%d|%I64d|%s", (int)g_sup.tf, (long)g_sup.tAfter, P(g_sellPx[0])) : "";
+   string kb = (g_dem.valid && !g_floorManual) ? StringFormat("%d|%I64d|%s", (int)g_dem.tf, (long)g_dem.tAfter, P(g_buyPx[0]))  : "";
+   if(ks != g_touchKeyS || g_newBar)
+     {
+      g_touchKeyS = ks;
+      g_touchSell = (ks == "") ? 0 : AreaTouches(g_sup.tf, g_sup.tAfter, g_sellPx[0], -1);
+     }
+   if(kb != g_touchKeyB || g_newBar)
+     {
+      g_touchKeyB = kb;
+      g_touchBuy = (kb == "") ? 0 : AreaTouches(g_dem.tf, g_dem.tAfter, g_buyPx[0], +1);
+     }
+   bool fullS = (g_touchSell >= InpMaxTouches);
+   bool fullB = (g_touchBuy  >= InpMaxTouches);
+   g_blockSell = fullS && InpTouchMode == TOUCH_SKIP;
+   g_blockBuy  = fullB && InpTouchMode == TOUCH_SKIP;
+   g_lim2Sell  = fullS && InpTouchMode == TOUCH_LAST2;
+   g_lim2Buy   = fullB && InpTouchMode == TOUCH_LAST2;
   }
 
 //+------------------------------------------------------------------+
@@ -770,6 +1224,27 @@ void ComputeLevels()
   {
    g_ceiling   = EffCeil();
    g_floor     = EffFloor();
+   g_virtCeil  = g_virtFloor = false;
+   g_halfDeep  = g_tooWide = false;
+   g_wideLotF  = 1.0;
+   g_oppSell   = g_oppBuy = false;
+
+   //--- trending: atap / lantai virtual dari tinggi base (TP tengah = 1:1 lebar area)
+   if(!g_ceilManual && !g_floorManual && g_trendSide != 0)
+     {
+      if(g_trendSide > 0 && g_dem.valid && g_floor > 0)
+        {
+         g_ceiling  = NormPrice(g_floor + (g_dem.hi - g_dem.lo) * 100.0 / g_entryPct);
+         g_virtCeil = true;
+        }
+      if(g_trendSide < 0 && g_sup.valid && g_ceiling > 0)
+        {
+         g_floor     = NormPrice(g_ceiling - (g_sup.hi - g_sup.lo) * 100.0 / g_entryPct);
+         g_virtFloor = true;
+        }
+     }
+
+   g_trendEff  = g_virtCeil ? +1 : (g_virtFloor ? -1 : 0);
    g_haveCeil  = (g_ceiling > 0);
    g_haveFloor = (g_floor > 0);
    g_lvBasic   = false;
@@ -791,21 +1266,35 @@ void ComputeLevels()
    double rng = g_ceiling - g_floor;
    g_range    = rng;
    double depth = rng * g_entryPct / 100.0;
+   g_areaW    = depth;
+   g_tooWide  = AreaTooWide(depth);
+   g_halfDeep = g_tooWide && InpTooWideMode == WIDE_HALF;
+   if(InpAreaWidePips > 0 && InpWideLotFactor > 0 && depth / PipSz() > InpAreaWidePips)
+      g_wideLotF = InpWideLotFactor;
+
    g_areaSell = NormPrice(g_ceiling - depth);
    g_areaBuy  = NormPrice(g_floor + depth);
-   g_tp       = NormPrice(g_floor + rng * g_tpPct / 100.0);
+   g_tpMid    = NormPrice(g_floor + rng * g_tpPct / 100.0);
    g_clSell   = NormPrice(g_ceiling + rng * g_clPct / 100.0);
    g_clBuy    = NormPrice(g_floor - rng * g_clPct / 100.0);
    g_slSell   = NormPrice(g_ceiling + rng * g_slPct / 100.0 + InpSLExtra);
    g_slBuy    = NormPrice(g_floor - rng * g_slPct / 100.0 - InpSLExtra);
 
-   double spreadDepth = depth * InpLayerCoverPct / 100.0;
+   //--- layer berjarak sama di area (mode setengah area: hanya bagian yang lebih dalam)
+   double startD  = depth * (g_halfDeep ? 0.5 : 1.0);
+   double spreadD = startD * InpLayerCoverPct / 100.0;
    for(int i = 0; i < g_layers; i++)
      {
       double frac = (g_layers == 1) ? 0.0 : (double)i / (g_layers - 1);
-      g_sellPx[i] = NormPrice(g_ceiling - depth + spreadDepth * frac);
-      g_buyPx[i]  = NormPrice(g_floor + depth - spreadDepth * frac);
+      g_sellPx[i] = NormPrice(g_ceiling - startD + spreadD * frac);
+      g_buyPx[i]  = NormPrice(g_floor + startD - spreadD * frac);
      }
+
+   g_tpSell = g_tpBuy = g_tpMid;
+   if(InpTPMode == TP_OPPOSING && g_trendEff == 0)
+      FindOpposing();
+   UpdateTouches();
+
    g_lvBasic = true;
    CalcLots();
 
@@ -817,21 +1306,39 @@ void ComputeLevels()
          g_status = "Range " + P(rng) + " di luar batas min/maks";
          return;
         }
-      if(g_areaSell - g_tp < InpMinTPDistance || g_tp - g_areaBuy < InpMinTPDistance)
+      if(g_tooWide && InpTooWideMode == WIDE_SKIP)
+        {
+         g_status = StringFormat("Area %.0f pips terlalu lebar - tidak diambil", depth / PipSz());
+         return;
+        }
+      if(g_farAway)
+        {
+         g_status = "Area masih jauh dari harga - ngopi dulu";
+         return;
+        }
+      bool chkS = (g_trendEff <= 0), chkB = (g_trendEff >= 0);
+      if((chkS && g_sellPx[0] - g_tpSell < InpMinTPDistance) || (chkB && g_tpBuy - g_buyPx[0] < InpMinTPDistance))
         {
          g_status = "Jarak Entry ke TP terlalu kecil";
          return;
         }
      }
    g_lvValid = true;
-   g_status  = "Setup siap";
+   if(g_trendEff > 0)
+      g_status = "TRENDING: Buy saja (TP 1:1)";
+   else
+      if(g_trendEff < 0)
+         g_status = "TRENDING: Sell saja (TP 1:1)";
+      else
+         g_status = "Setup siap";
   }
 
 string MakeSig()
   {
-   return P(g_ceiling) + "|" + P(g_floor) + "|" +
-          StringFormat("%.2f|%.2f|%.2f|%.2f|%d|%d|%.4f|%.4f|%.4f|", g_entryPct, g_tpPct, g_clPct, g_slPct,
-                       g_layers, g_lotMode, g_lotFixed, g_riskPct, g_moneyPip) + g_multStr;
+   return P(g_ceiling) + "|" + P(g_floor) + "|" + P(g_tpSell) + "|" + P(g_tpBuy) + "|" +
+          StringFormat("%.2f|%.2f|%.2f|%.2f|%d|%d|%.4f|%.4f|%.4f|%.1f|%d|%d|%.2f|", g_entryPct, g_tpPct, g_clPct, g_slPct,
+                       g_layers, g_lotMode, g_lotFixed, g_riskPct, g_moneyPip, g_durPips, g_trendEff,
+                       (int)g_halfDeep, g_wideLotF) + g_multStr;
   }
 
 //+------------------------------------------------------------------+
@@ -920,9 +1427,15 @@ int PlaceSide(const int side, const bool manual)
          return 0;
       if((side < 0 && g_sellDone) || (side > 0 && g_buyDone))
          return 0;
+      if((side < 0 && g_trendEff > 0) || (side > 0 && g_trendEff < 0))
+         return 0;                       // trending: hanya searah trend
+      if((side < 0 && g_blockSell) || (side > 0 && g_blockBuy))
+         return 0;                       // sudah maksimal sentuhan
       if(TimeCurrent() < g_nextTry)
          return 0;
      }
+   bool   lim2 = !manual && ((side < 0 && g_lim2Sell) || (side > 0 && g_lim2Buy));
+   double lotF = lim2 ? MathMax(0.0, InpLast2LotFactor) : 1.0;
 
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
@@ -943,24 +1456,28 @@ int PlaceSide(const int side, const bool manual)
    int placed = 0;
    for(int i = 0; i < g_layers; i++)
      {
+      if(lim2 && i < g_layers - 2)
+         continue;                       // hanya 2 layer terakhir
       bool ok = false;
       if(side < 0)
         {
          if(g_sellPlaced[i])
             continue;
          double p = g_sellPx[i];
-         if(p - bid <= minDist || sl - p <= minDist || p - g_tp <= minDist)
+         if(p - bid <= minDist || sl - p <= minDist || p - g_tpSell <= minDist)
             continue;
-         ok = trade.SellLimit(g_sellLot[i], p, _Symbol, sl, g_tp, ttype, exp, LayerComment(-1, i));
+         double lot = lim2 ? NormLot(g_sellLot[i] * lotF) : g_sellLot[i];
+         ok = trade.SellLimit(lot, p, _Symbol, sl, g_tpSell, ttype, exp, LayerComment(-1, i));
         }
       else
         {
          if(g_buyPlaced[i])
             continue;
          double p = g_buyPx[i];
-         if(ask - p <= minDist || p - sl <= minDist || g_tp - p <= minDist)
+         if(ask - p <= minDist || p - sl <= minDist || g_tpBuy - p <= minDist)
             continue;
-         ok = trade.BuyLimit(g_buyLot[i], p, _Symbol, sl, g_tp, ttype, exp, LayerComment(+1, i));
+         double lot = lim2 ? NormLot(g_buyLot[i] * lotF) : g_buyLot[i];
+         ok = trade.BuyLimit(lot, p, _Symbol, sl, g_tpBuy, ttype, exp, LayerComment(+1, i));
         }
 
       uint rc = trade.ResultRetcode();
@@ -973,7 +1490,8 @@ int PlaceSide(const int side, const bool manual)
             g_placedClSell  = g_clSell;
             g_plLayersSell  = g_layers;
             g_plLastSell    = g_sellPx[g_layers - 1];
-            g_plEntrySell   = g_areaSell;
+            g_plEntrySell   = g_sellPx[0];          // proximal (entry pertama)
+            g_placedTF      = g_zoneTF;
            }
          else
            {
@@ -981,7 +1499,8 @@ int PlaceSide(const int side, const bool manual)
             g_placedClBuy  = g_clBuy;
             g_plLayersBuy  = g_layers;
             g_plLastBuy    = g_buyPx[g_layers - 1];
-            g_plEntryBuy   = g_areaBuy;
+            g_plEntryBuy   = g_buyPx[0];
+            g_placedTF     = g_zoneTF;
            }
         }
       else
@@ -1025,15 +1544,21 @@ void ManualPlace(const int side)
 //+------------------------------------------------------------------+
 void CheckCutLoss(const int posS, const int posB)
   {
+   //--- CL dinilai di TF tempat PAC dilihat (entry M1 -> CL tunggu M1 break, dst.)
+   ENUM_TIMEFRAMES tf = g_placedTF;
+   datetime bt = iTime(_Symbol, tf, 0);
+   bool nb = (bt != 0 && bt != g_clBarTime);
+   if(bt != 0)
+      g_clBarTime = bt;
    if(InpCLMode == CL_AS_SL)
       return;
    if(posS > 0 && g_placedClSell > 0)
      {
       bool hit = (InpCLMode == CL_TOUCH) ? (SymbolInfoDouble(_Symbol, SYMBOL_ASK) >= g_placedClSell)
-                 : (g_newBar && iClose(_Symbol, InpTF, 1) > g_placedClSell);
+                 : (nb && iClose(_Symbol, tf, 1) > g_placedClSell);
       if(hit)
         {
-         Print("Cut Loss SELL kena di ", P(g_placedClSell), ", menutup semua posisi Sell");
+         PrintFormat("Cut Loss SELL kena di %s (%s), menutup semua posisi Sell", P(g_placedClSell), TFName(tf));
          g_clHitSell = true;
          ClosePositions(-1);
         }
@@ -1041,10 +1566,10 @@ void CheckCutLoss(const int posS, const int posB)
    if(posB > 0 && g_placedClBuy > 0)
      {
       bool hit = (InpCLMode == CL_TOUCH) ? (SymbolInfoDouble(_Symbol, SYMBOL_BID) <= g_placedClBuy)
-                 : (g_newBar && iClose(_Symbol, InpTF, 1) < g_placedClBuy);
+                 : (nb && iClose(_Symbol, tf, 1) < g_placedClBuy);
       if(hit)
         {
-         Print("Cut Loss BUY kena di ", P(g_placedClBuy), ", menutup semua posisi Buy");
+         PrintFormat("Cut Loss BUY kena di %s (%s), menutup semua posisi Buy", P(g_placedClBuy), TFName(tf));
          g_clHitBuy = true;
          ClosePositions(+1);
         }
@@ -1141,46 +1666,54 @@ void CheckTPShift(const int posS, const int posB)
    TPShiftSide(+1, posB);
   }
 
+//--- satu sisi selesai: rugi / manual / distal terisi = zona selesai, TP = boleh re-entry
+void SideClosed(const int side, const bool loss, const bool user, const bool shifted)
+  {
+   bool manualLv = (side < 0) ? g_ceilManual : g_floorManual;
+   if(loss || user || shifted || !InpReuseZone)
+     {
+      if(!manualLv && (loss || shifted || !InpReuseZone))
+         MarkUsed(side < 0 ? g_sup : g_dem);
+      MarkSideDone(side);
+      if(InpDeleteSideOnClose)
+         DeletePendings(side);
+      if(loss && InpCancelAllOnSL)
+        {
+         DeletePendings(0);
+         MarkSideDone(-side);
+        }
+     }
+   else
+     {
+      //--- TP: zona masih hidup, pasang lagi layer yang sudah terisi (re-entry)
+      DeletePendings(side);
+      if(side < 0)
+        { ArrayInitialize(g_sellPlaced, false); g_sellDone = false; }
+      else
+        { ArrayInitialize(g_buyPlaced, false);  g_buyDone = false; }
+      PrintFormat("TP %s: zona masih valid, layer dipasang lagi untuk re-entry", (side < 0 ? "SELL" : "BUY"));
+     }
+   g_forceDetect = true;
+  }
+
 void ProcessEvents(const int posS, const int posB)
   {
    if(g_evtSell && posS == 0)
      {
-      bool loss = g_evtSellSL || g_clHitSell;
-      if(!g_ceilManual)
-         MarkUsed(g_sup);
-      MarkSideDone(-1);
-      if(InpDeleteSideOnClose)
-         DeletePendings(-1);
-      if(loss && InpCancelAllOnSL)
-        {
-         DeletePendings(0);
-         MarkSideDone(+1);
-        }
-      g_evtSell = g_evtSellSL = g_clHitSell = false;
-      g_forceDetect = true;
+      SideClosed(-1, g_evtSellSL || g_clHitSell, g_userCloseS, g_tpShiftSell);
+      g_evtSell = g_evtSellSL = g_clHitSell = g_userCloseS = false;
      }
    if(g_evtBuy && posB == 0)
      {
-      bool loss = g_evtBuySL || g_clHitBuy;
-      if(!g_floorManual)
-         MarkUsed(g_dem);
-      MarkSideDone(+1);
-      if(InpDeleteSideOnClose)
-         DeletePendings(+1);
-      if(loss && InpCancelAllOnSL)
-        {
-         DeletePendings(0);
-         MarkSideDone(-1);
-        }
-      g_evtBuy = g_evtBuySL = g_clHitBuy = false;
-      g_forceDetect = true;
+      SideClosed(+1, g_evtBuySL || g_clHitBuy, g_userCloseB, g_tpShiftBuy);
+      g_evtBuy = g_evtBuySL = g_clHitBuy = g_userCloseB = false;
      }
   }
 
 //+------------------------------------------------------------------+
 //| Mesin AUTO                                                       |
 //+------------------------------------------------------------------+
-void AutoEngine(const int posS, const int posB, const bool filtersOk)
+void AutoEngine(const int posS, const int posB, const int penS, const int penB, const bool filtersOk)
   {
    if(!g_autoOn || !g_detOK)
       return;
@@ -1196,6 +1729,35 @@ void AutoEngine(const int posS, const int posB, const bool filtersOk)
       return;
      }
 
+   //--- aturan sentuhan maksimal per sisi
+   if(g_blockSell && posS == 0 && penS > 0)
+     {
+      DeletePendings(-1);
+      Print("Area Sell sudah ", g_touchSell, "x disentuh: tidak entry lagi");
+     }
+   if(g_blockBuy && posB == 0 && penB > 0)
+     {
+      DeletePendings(+1);
+      Print("Area Buy sudah ", g_touchBuy, "x disentuh: tidak entry lagi");
+     }
+   if(g_lim2Sell != g_lim2SellPrev && posS == 0)
+     {
+      DeletePendings(-1);
+      ArrayInitialize(g_sellPlaced, false);
+      g_lim2SellPrev = g_lim2Sell;
+     }
+   if(g_lim2Buy != g_lim2BuyPrev && posB == 0)
+     {
+      DeletePendings(+1);
+      ArrayInitialize(g_buyPlaced, false);
+      g_lim2BuyPrev = g_lim2Buy;
+     }
+   //--- trending: sisi lawan trend tidak boleh punya pending
+   if(g_trendEff > 0 && posS == 0 && penS > 0)
+      DeletePendings(-1);
+   if(g_trendEff < 0 && posB == 0 && penB > 0)
+      DeletePendings(+1);
+
    string sig = MakeSig();
    if(sig != g_placedSig)
      {
@@ -1205,8 +1767,9 @@ void AutoEngine(const int posS, const int posB, const bool filtersOk)
       ResetPlaced();
       g_sellDone = g_buyDone = false;
       g_placedSig = sig;
-      PrintFormat("Setup: Ceiling %s | Entry Sell %s | TP %s | Entry Buy %s | Floor %s | CL %s / %s | SL %s / %s",
-                  P(g_ceiling), P(g_areaSell), P(g_tp), P(g_areaBuy), P(g_floor),
+      PrintFormat("Setup PAC %s%s: Ceiling %s | Entry Sell %s | TP %s / %s | Entry Buy %s | Floor %s | CL %s / %s | SL %s / %s",
+                  TFName(g_zoneTF), (g_trendEff > 0 ? " TREND BUY" : (g_trendEff < 0 ? " TREND SELL" : "")),
+                  P(g_ceiling), P(g_areaSell), P(g_tpSell), P(g_tpBuy), P(g_areaBuy), P(g_floor),
                   P(g_clSell), P(g_clBuy), P(g_slSell), P(g_slBuy));
      }
    if(!filtersOk)
@@ -1398,6 +1961,8 @@ void SaveState()
    FileWriteString(h, "lotmode="   + IntegerToString(g_lotMode) + "\n");
    FileWriteString(h, "lotfixed="  + DoubleToString(g_lotFixed, 4) + "\n");
    FileWriteString(h, "risk="      + DoubleToString(g_riskPct, 4) + "\n");
+   FileWriteString(h, "dur="       + DoubleToString(g_durPips, 1) + "\n");
+   FileWriteString(h, "pltf="      + IntegerToString((int)g_placedTF) + "\n");
    FileWriteString(h, "mpp="       + DoubleToString(g_moneyPip, 4) + "\n");
    FileWriteString(h, "layers="    + IntegerToString(g_layers) + "\n");
    FileWriteString(h, "mult="      + g_multStr + "\n");
@@ -1447,10 +2012,12 @@ void LoadState()
       string v = StringSubstr(line, p + 1);
       double d = StringToDouble(v);
       if(k == "auto")          g_autoOn = (v == "1");
-      else if(k == "lotmode")  g_lotMode = (int)MathMax(0, MathMin(2, (int)d));
+      else if(k == "lotmode")  g_lotMode = (int)MathMax(0, MathMin(3, (int)d));
       else if(k == "lotfixed" && d > 0) g_lotFixed = d;
       else if(k == "risk" && d > 0)     g_riskPct = d;
       else if(k == "mpp" && d > 0)      g_moneyPip = d;
+      else if(k == "dur" && d > 0)      g_durPips = d;
+      else if(k == "pltf" && d > 0)     g_placedTF = (ENUM_TIMEFRAMES)(int)d;
       else if(k == "layers")   g_layers = (int)MathMax(1, MathMin(MAX_LAYERS, (int)d));
       else if(k == "mult")     ParseMult(v);
       else if(k == "entry" && d > 0)    g_entryPct = d;
@@ -1604,16 +2171,16 @@ void DrawChart(const bool force)
 
    if(g_haveCeil)
       DrawLevel(OBJ_PFX + "CEIL", g_ceiling, InpCeilingColor, STYLE_SOLID, 2,
-                "Ceiling" + (g_ceilManual ? " (M)" : ""), tLabel, g_unlock);
+                "Ceiling" + (g_ceilManual ? " (M)" : (g_virtCeil ? " (virtual)" : " " + TFName(g_zoneTF))), tLabel, g_unlock);
    else
       DeleteLevel(OBJ_PFX + "CEIL");
    if(g_haveFloor)
       DrawLevel(OBJ_PFX + "FLR", g_floor, InpFloorColor, STYLE_SOLID, 2,
-                "Floor" + (g_floorManual ? " (M)" : ""), tLabel, g_unlock);
+                "Floor" + (g_floorManual ? " (M)" : (g_virtFloor ? " (virtual)" : " " + TFName(g_zoneTF))), tLabel, g_unlock);
    else
       DeleteLevel(OBJ_PFX + "FLR");
 
-   string lv[] = {"SLS", "CLS", "ASEL", "TP", "ABUY", "CLB", "SLB"};
+   string lv[] = {"SLS", "CLS", "ASEL", "TP", "TP2", "ABUY", "CLB", "SLB"};
    if(!g_lvBasic)
      {
       for(int i = 0; i < ArraySize(lv); i++)
@@ -1627,37 +2194,63 @@ void DrawChart(const bool force)
       return;
      }
 
+   //--- trending: sisi lawan trend tidak digambar (tidak ditradingkan)
+   bool showS = (g_trendEff <= 0), showB = (g_trendEff >= 0);
    bool clIsSL = (InpCLMode == CL_AS_SL);
-   if(clIsSL)
-     {
+   if(clIsSL || !showS)
       DeleteLevel(OBJ_PFX + "SLS");
+   else
+      DrawLevel(OBJ_PFX + "SLS", g_slSell, InpSLColor, STYLE_DASH, 1, "Stoploss", tLabel);
+   if(clIsSL || !showB)
       DeleteLevel(OBJ_PFX + "SLB");
+   else
+      DrawLevel(OBJ_PFX + "SLB", g_slBuy,  InpSLColor, STYLE_DASH, 1, "Stoploss", tLabel);
+   if(showS)
+     {
+      DrawLevel(OBJ_PFX + "CLS",  g_clSell,   InpCLColor,       STYLE_DOT,   1, "CL",         tLabel);
+      DrawLevel(OBJ_PFX + "ASEL", g_areaSell, InpAreaSellColor, STYLE_SOLID, 1, "Entry Sell", tLabel);
      }
    else
      {
-      DrawLevel(OBJ_PFX + "SLS", g_slSell, InpSLColor, STYLE_DASH, 1, "Stoploss", tLabel);
-      DrawLevel(OBJ_PFX + "SLB", g_slBuy,  InpSLColor, STYLE_DASH, 1, "Stoploss", tLabel);
+      DeleteLevel(OBJ_PFX + "CLS");
+      DeleteLevel(OBJ_PFX + "ASEL");
      }
-   DrawLevel(OBJ_PFX + "CLS",  g_clSell,   InpCLColor,       STYLE_DOT,   1, "CL",         tLabel);
-   DrawLevel(OBJ_PFX + "ASEL", g_areaSell, InpAreaSellColor, STYLE_SOLID, 1, "Entry Sell", tLabel);
-   DrawLevel(OBJ_PFX + "TP",   g_tp,       InpTPColor,       STYLE_DASH,  1, "TP",         tLabel);
-   DrawLevel(OBJ_PFX + "ABUY", g_areaBuy,  InpAreaBuyColor,  STYLE_SOLID, 1, "Entry Buy",  tLabel);
-   DrawLevel(OBJ_PFX + "CLB",  g_clBuy,    InpCLColor,       STYLE_DOT,   1, "CL",         tLabel);
+   if(showB)
+     {
+      DrawLevel(OBJ_PFX + "ABUY", g_areaBuy,  InpAreaBuyColor,  STYLE_SOLID, 1, "Entry Buy",  tLabel);
+      DrawLevel(OBJ_PFX + "CLB",  g_clBuy,    InpCLColor,       STYLE_DOT,   1, "CL",         tLabel);
+     }
+   else
+     {
+      DeleteLevel(OBJ_PFX + "ABUY");
+      DeleteLevel(OBJ_PFX + "CLB");
+     }
+   //--- TP: satu garis bila sama (tengah), dua garis bila TP opposing berbeda
+   if(MathAbs(g_tpSell - g_tpBuy) < _Point * 0.5 || !showS || !showB)
+     {
+      double tpx = showB && !showS ? g_tpBuy : g_tpSell;
+      string tpl = (g_trendEff != 0) ? "TP 1:1" : "TP";
+      DrawLevel(OBJ_PFX + "TP", tpx, InpTPColor, STYLE_DASH, 1, tpl, tLabel);
+      DeleteLevel(OBJ_PFX + "TP2");
+     }
+   else
+     {
+      DrawLevel(OBJ_PFX + "TP",  g_tpSell, InpTPColor, STYLE_DASH, 1, g_oppSell ? "TP Sell (opp)" : "TP Sell", tLabel);
+      DrawLevel(OBJ_PFX + "TP2", g_tpBuy,  InpTPColor, STYLE_DASH, 1, g_oppBuy ? "TP Buy (opp)" : "TP Buy",  tLabel);
+     }
 
    for(int i = 0; i < MAX_LAYERS; i++)
      {
       string ns = OBJ_PFX + "LS" + IntegerToString(i);
       string nb = OBJ_PFX + "LB" + IntegerToString(i);
-      if(i < g_layers)
-        {
+      if(i < g_layers && showS)
          DrawLevel(ns, g_sellPx[i], InpLayerColor, STYLE_DOT, 1, "", tLabel);
-         DrawLevel(nb, g_buyPx[i],  InpLayerColor, STYLE_DOT, 1, "", tLabel);
-        }
       else
-        {
          DeleteLevel(ns);
+      if(i < g_layers && showB)
+         DrawLevel(nb, g_buyPx[i],  InpLayerColor, STYLE_DOT, 1, "", tLabel);
+      else
          DeleteLevel(nb);
-        }
      }
    ChartRedraw();
   }
@@ -1789,12 +2382,45 @@ void SetH(const string id, const int h)
 //+------------------------------------------------------------------+
 //| Panel: susun objek                                               |
 //+------------------------------------------------------------------+
+//--- ringkasan PAC untuk panel
+string ZoneTag(const SZone &z, const bool manual, const bool virt)
+  {
+   if(manual)
+      return "manual";
+   if(virt)
+      return "virtual";
+   if(!z.valid)
+      return "-";
+   return (z.orig ? "ORI" : "REA") + " " + TFName(z.tf) + " piv" + IntegerToString(z.piv);
+  }
+
+string PacInfo()
+  {
+   string t = "PAC " + TFName(g_zoneTF);
+   if(g_trendEff > 0)
+      t += " TREND BUY";
+   else if(g_trendEff < 0)
+      t += " TREND SELL";
+   t += " | S: " + ZoneTag(g_sup, g_ceilManual, g_virtCeil) + " t" + IntegerToString(g_touchSell) + "/" + IntegerToString(InpMaxTouches);
+   t += " | B: " + ZoneTag(g_dem, g_floorManual, g_virtFloor) + " t" + IntegerToString(g_touchBuy) + "/" + IntegerToString(InpMaxTouches);
+   if(g_lvBasic)
+      t += " | Area " + DoubleToString(g_areaW / PipSz(), 0) + "p" + (g_halfDeep ? " (1/2)" : "") +
+           (g_wideLotF < 1.0 ? " lotx" + DoubleToString(g_wideLotF, 2) : "");
+   if(g_oppSell || g_oppBuy)
+      t += " | TP opp";
+   if(g_farAway)
+      t += " | jauh";
+   return t;
+  }
+
 string LotCaption()
   {
    if(g_lotMode == LOT_RISK)
       return "Risk %";
    if(g_lotMode == LOT_PIPS)
       return "$ / Pip";
+   if(g_lotMode == LOT_DUR)
+      return "Tahan pips";
    return "Lot";
   }
 
@@ -1804,6 +2430,8 @@ string LotValueStr()
       return DoubleToString(g_riskPct, 2);
    if(g_lotMode == LOT_PIPS)
       return DoubleToString(g_moneyPip, 2);
+   if(g_lotMode == LOT_DUR)
+      return DoubleToString(g_durPips, 0);
    return DoubleToString(g_lotFixed, LotDigits());
   }
 
@@ -1819,7 +2447,7 @@ void BuildPanel()
    UIRect("HDR", x, y, W, 30, C_HDR, C_HDR);
    UIRect("HLN", x, y + 30, W, 2, C_LINE, C_LINE);
    UIButton("AUTO", x + 8, y + 5, 88, 20, "", C_TABON, clrWhite, 8);
-   UILabel("TIT", x + 104, y + 8, "SD ZONE EA", C_DIM, 9);
+   UILabel("TIT", x + 104, y + 8, "PAC ZONE EA", C_DIM, 9);
    UILabel("TMR", x + W - 108, y + 7, "", C_RED, 10, "Arial Bold", ANCHOR_RIGHT_UPPER);
    UIButton("HELP", x + W - 100, y + 5, 46, 20, "Help", C'40,60,120', clrWhite, 8);
    UIButton("MIN", x + W - 48, y + 5, 40, 20, g_minMain ? "+" : "-", C_HDR, clrWhite, 12);
@@ -1827,14 +2455,15 @@ void BuildPanel()
    int cy = y + 32;
    if(!g_minMain)
      {
-      int hTop = 100, hSet = g_showSet ? 36 : 0, hBox = 236, hBot = 34 + 34 + 36 + 46;
+      int hTop = 100, hSet = g_showSet ? 36 : 0, hBox = 236, hBot = 34 + 34 + 36 + 62;
       UIRect("BG", x, cy, W, hTop + hSet + hBox + hBot, C_BG, C_BG);
       UIRect("SEC1", x, cy, W, hTop, C_SEC, C_SEC);
 
       //--- baris 1: mode lot + layer
-      UIButton("T_RISK", x + 8,   cy + 8, 66, 24, "% RISK", C_TABOFF, C_DIM, 9);
-      UIButton("T_PIPS", x + 76,  cy + 8, 66, 24, "PIPS",   C_TABOFF, C_DIM, 9);
-      UIButton("T_FIX",  x + 144, cy + 8, 66, 24, "FIXED",  C_TABOFF, C_DIM, 9);
+      UIButton("T_RISK", x + 8,   cy + 8, 50, 24, "% RISK", C_TABOFF, C_DIM, 8);
+      UIButton("T_PIPS", x + 60,  cy + 8, 50, 24, "PIPS",   C_TABOFF, C_DIM, 8);
+      UIButton("T_FIX",  x + 112, cy + 8, 50, 24, "FIXED",  C_TABOFF, C_DIM, 8);
+      UIButton("T_DUR",  x + 164, cy + 8, 50, 24, "TAHAN",  C_TABOFF, C_DIM, 8);
       UILabel("L_LAY", x + 222, cy + 13, "LAYERS :", C_DIM, 9);
       UIButton("LAY_DN", x + 292, cy + 8, 22, 24, SYM_DN(), C_EDITBG, C_TXT, 8);
       UIEdit("LAY_ED", x + 316, cy + 8, 80, 24, IntegerToString(g_layers), C_EDITBG, clrWhite, false);
@@ -1912,7 +2541,8 @@ void BuildPanel()
       UILabel("L_CHK", x + 36, cy + 3, "Unlock Lines", C_TXT, 9);
       UILabel("STAT", x + 150, cy + 4, "", C_DIM, 8, "Arial");
       UILabel("STAT2", x + 10, cy + 26, "", C_DIM, 8, "Arial");
-      cy += 46;
+      UILabel("STAT3", x + 10, cy + 42, "", C'120,170,240', 8, "Arial");
+      cy += 62;
      }
 
    //--- Running Trades
@@ -1952,13 +2582,17 @@ void BuildPanel()
      {
       string h[] =
         {
-         "PANDUAN SINGKAT",
-         "AUTO ON/OFF : EA memasang pending order otomatis",
+         "PANDUAN SINGKAT (PAC = Pivot And Control)",
+         "AUTO ON/OFF : EA mencari zona PAC (M1>M2>M3>M5) & pasang limit",
          "% RISK : total risiko semua layer sampai Stoploss (% balance)",
          "PIPS   : nilai $ per pip untuk layer dengan pengali 1",
          "FIXED  : lot untuk layer dengan pengali 1",
-         "LAYERS : jumlah layer per sisi (1-20)",
-         "Mult/Layer : pengali lot tiap layer, contoh 1,1,1,2,2,3,3",
+         "TAHAN  : ketahanan pips per layer (5000 = balance/50.000)",
+         "LAYERS : jumlah layer per sisi (PAC: 3-6 cukup)",
+         "Mult/Layer : pengali lot tiap layer, contoh 1 atau 1,1,2,2",
+         "CL ~x% : perkiraan rugi bila semua layer terisi lalu kena CL",
+         "PAC: ORI/REA = zona original/reaksi, piv = jumlah pivot,",
+         "     t = sentuhan area (maks " + IntegerToString(InpMaxTouches) + "), TREND = 1 sisi TP 1:1",
          "Floor / Ceiling : ketik harga = manual (M)",
          "Tombol A/M : kembali ke Auto (harga dari zona)",
          "BUY / SELL LIMIT : pasang semua layer secara manual",
@@ -2160,6 +2794,7 @@ void UpdatePanel(const string why, const bool edits = false)
       SetColor("T_RISK", g_lotMode == LOT_RISK  ? clrWhite : C_DIM, g_lotMode == LOT_RISK  ? C_TABON : C_TABOFF);
       SetColor("T_PIPS", g_lotMode == LOT_PIPS  ? clrWhite : C_DIM, g_lotMode == LOT_PIPS  ? C_TABON : C_TABOFF);
       SetColor("T_FIX",  g_lotMode == LOT_FIXED ? clrWhite : C_DIM, g_lotMode == LOT_FIXED ? C_TABON : C_TABOFF);
+      SetColor("T_DUR",  g_lotMode == LOT_DUR   ? clrWhite : C_DIM, g_lotMode == LOT_DUR   ? C_TABON : C_TABOFF);
       SetText("L_LOT", LotCaption());
       if(edits)   // kolom isian hanya diperbarui setelah aksi pengguna (agar tidak menimpa ketikan)
         {
@@ -2180,8 +2815,9 @@ void UpdatePanel(const string why, const bool edits = false)
            }
          int ld = LotDigits();
          SetText("INFO1", DoubleToString(mn, ld) + " ~ " + DoubleToString(mx, ld) + " lot / layer");
-         SetText("INFO2", "Total: " + DoubleToString(MathMax(sumS, sumB), ld) + " lot" + (g_lotWarn ? "  (min lot!)" : ""));
-         SetColor("INFO2", g_lotWarn ? clrOrange : C_GREEN);
+         SetText("INFO2", "Total: " + DoubleToString(MathMax(sumS, sumB), ld) + " lot | CL ~" +
+                 DoubleToString(g_clRiskPct, 1) + "%" + (g_lotWarn ? " (min lot!)" : ""));
+         SetColor("INFO2", (g_lotWarn || g_clRiskPct > 5.0) ? clrOrange : C_GREEN);
         }
       else
         {
@@ -2213,11 +2849,11 @@ void UpdatePanel(const string why, const bool edits = false)
       SetText("BE1", g_lvBasic ? P(g_areaBuy) : "-");
       SetText("BE2", g_lvBasic ? P(g_clBuy) : "-");
       SetText("BE3", g_lvBasic ? (clIsSL ? "= CL" : P(g_slBuy)) : "-");
-      SetText("BE4", g_lvBasic ? P(g_tp) : "-");
+      SetText("BE4", g_lvBasic ? P(g_tpBuy) : "-");
       SetText("SE1", g_lvBasic ? P(g_areaSell) : "-");
       SetText("SE2", g_lvBasic ? P(g_clSell) : "-");
       SetText("SE3", g_lvBasic ? (clIsSL ? "= CL" : P(g_slSell)) : "-");
-      SetText("SE4", g_lvBasic ? P(g_tp) : "-");
+      SetText("SE4", g_lvBasic ? P(g_tpSell) : "-");
 
       //--- tombol dengan jumlah
       SetText("CLOSE",  StringFormat("CLOSE ALL POSITIONS [%d]", posS + posB));
@@ -2240,7 +2876,8 @@ void UpdatePanel(const string why, const bool edits = false)
       SetText("STAT2", "Range " + (g_lvBasic ? P(g_range) : "-") +
               " | Jarak layer " + (gap > 0 ? P(gap) : "-") +
               " | Spread " + P(spread) +
-              " | CL: " + (InpCLMode == CL_CANDLE_CLOSE ? "candle close" : (InpCLMode == CL_TOUCH ? "sentuh" : "SL broker")));
+              " | CL: " + (InpCLMode == CL_CANDLE_CLOSE ? "close " + TFName(g_zoneTF) : (InpCLMode == CL_TOUCH ? "sentuh" : "SL broker")));
+      SetText("STAT3", PacInfo());
      }
    UpdateRunning();
   }
@@ -2250,6 +2887,11 @@ void UpdatePanel(const string why, const bool edits = false)
 //+------------------------------------------------------------------+
 void StepLot(const int dir)
   {
+   if(g_lotMode == LOT_DUR)
+     {
+      g_durPips = MathMax(500.0, g_durPips + dir * 500.0);
+      return;
+     }
    if(g_lotMode == LOT_FIXED)
      {
       double step = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
@@ -2325,6 +2967,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       else if(n == "T_RISK") g_lotMode = LOT_RISK;
       else if(n == "T_PIPS") g_lotMode = LOT_PIPS;
       else if(n == "T_FIX")  g_lotMode = LOT_FIXED;
+      else if(n == "T_DUR")  g_lotMode = LOT_DUR;
       else if(n == "LAY_DN") g_layers = (int)MathMax(1, g_layers - 1);
       else if(n == "LAY_UP") g_layers = (int)MathMin(MAX_LAYERS, g_layers + 1);
       else if(n == "LOT_DN") StepLot(-1);
@@ -2333,7 +2976,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
       else if(n == "SMODE")  ToggleManual(-1);
       else if(n == "BBTN")   ManualPlace(+1);
       else if(n == "SBTN")   ManualPlace(-1);
-      else if(n == "CLOSE")  ClosePositions(0);
+      else if(n == "CLOSE")  { g_userCloseS = g_userCloseB = true; ClosePositions(0); }
       else if(n == "DELALL") { DeletePendings(0);  MarkSideDone(-1); MarkSideDone(+1); }
       else if(n == "DELB")   { DeletePendings(+1); MarkSideDone(+1); }
       else if(n == "DELS")   { DeletePendings(-1); MarkSideDone(-1); }
@@ -2362,6 +3005,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
               {
                if(g_lotMode == LOT_FIXED)     g_lotFixed = v;
                else if(g_lotMode == LOT_RISK) g_riskPct  = v;
+               else if(g_lotMode == LOT_DUR)  g_durPips  = v;
                else                           g_moneyPip = v;
               }
            }
@@ -2418,6 +3062,10 @@ int OnInit()
      { Print("Nilai CL / SL / sebaran layer tidak valid"); return INIT_PARAMETERS_INCORRECT; }
    if(InpBaseMin < 1 || InpBaseMax < InpBaseMin)
      { Print("Jumlah candle base tidak valid"); return INIT_PARAMETERS_INCORRECT; }
+   if(!ParseTFList())
+     { Print("Daftar TF PAC tidak valid: ", InpTFList, " (contoh: M1,M2,M3,M5)"); return INIT_PARAMETERS_INCORRECT; }
+   if(InpDurPips <= 0)
+     { Print("Ketahanan pips harus > 0"); return INIT_PARAMETERS_INCORRECT; }
 
    //--- nilai awal dari input
    g_autoOn   = InpAutoTrade;
@@ -2425,6 +3073,7 @@ int OnInit()
    g_lotFixed = InpFixedLot;
    g_riskPct  = InpRiskPercent;
    g_moneyPip = InpMoneyPerPip;
+   g_durPips  = InpDurPips;
    g_layers   = InpLayers;
    ParseMult(InpMultList);
    g_entryPct = InpEntryZonePct;
@@ -2435,6 +3084,9 @@ int OnInit()
    g_ceilManualPx = g_floorManualPx = 0;
    g_placedSig = "";
    g_placedClSell = g_placedClBuy = 0;
+   g_placedTF  = g_tfs[0];
+   g_clBarTime = 0;
+   g_userCloseS = g_userCloseB = false;
    ResetPlaced();
    g_sellDone = g_buyDone = false;
 
@@ -2449,15 +3101,28 @@ int OnInit()
    trade.SetAsyncMode(false);
    trade.LogLevel(LOG_LEVEL_ERRORS);
 
-   g_atrHandle = iATR(_Symbol, InpTF, InpATRPeriod);
-   if(g_atrHandle == INVALID_HANDLE)
-     { Print("Gagal membuat ATR"); return INIT_FAILED; }
+   int nt = ArraySize(g_tfs);
+   ArrayResize(g_atrH, nt);
+   ArrayResize(g_tfATR, nt);
+   for(int i = 0; i < nt; i++)
+     {
+      g_tfATR[i] = 0;
+      g_atrH[i]  = iATR(_Symbol, g_tfs[i], InpATRPeriod);
+      if(g_atrH[i] == INVALID_HANDLE)
+        { Print("Gagal membuat ATR ", TFName(g_tfs[i])); return INIT_FAILED; }
+     }
+   g_atrD1 = iATR(_Symbol, PERIOD_D1, 14);
+   if(g_atrD1 == INVALID_HANDLE)
+      Print("PERINGATAN: ATR Daily tidak tersedia, batas % Daily ATR tidak dipakai");
 
    if(AccountInfoInteger(ACCOUNT_MARGIN_MODE) != ACCOUNT_MARGIN_MODE_RETAIL_HEDGING)
       Print("PERINGATAN: akun bukan tipe HEDGING. Posisi Buy dan Sell akan saling netting.");
 
-   ZoneReset(g_candSup);
-   ZoneReset(g_candDem);
+   ArrayResize(g_zones, 0);
+   g_needSelect = true;
+   g_trendSide  = 0;
+   g_trendEff   = 0;
+   g_farAway    = false;
    ZoneReset(g_sup);
    ZoneReset(g_dem);
    g_forceDetect = true;
@@ -2482,8 +3147,13 @@ void OnDeinit(const int reason)
   {
    EventKillTimer();
    SaveState();
-   if(g_atrHandle != INVALID_HANDLE)
-      IndicatorRelease(g_atrHandle);
+   for(int i = 0; i < ArraySize(g_atrH); i++)
+      if(g_atrH[i] != INVALID_HANDLE)
+         IndicatorRelease(g_atrH[i]);
+   ArrayResize(g_atrH, 0);
+   if(g_atrD1 != INVALID_HANDLE)
+      IndicatorRelease(g_atrD1);
+   g_atrD1 = INVALID_HANDLE;
    ObjectsDeleteAll(0, OBJ_PFX);
    ObjectsDeleteAll(0, PNL_PFX);
    Comment("");
@@ -2504,7 +3174,7 @@ void OnTimer()
 
 void OnTick()
   {
-   datetime bt = iTime(_Symbol, InpTF, 0);
+   datetime bt = iTime(_Symbol, g_tfs[0], 0);
    g_newBar = (bt != g_lastBarTime);
    if(g_newBar)
       g_lastBarTime = bt;
@@ -2543,7 +3213,7 @@ void OnTick()
       ResetPlaced();
      }
 
-   AutoEngine(posS, posB, ok);
+   AutoEngine(posS, posB, penS, penB, ok);
    DrawChart(false);
    if(InpShowPanel)
      {

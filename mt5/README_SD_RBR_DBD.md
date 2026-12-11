@@ -1,10 +1,38 @@
-# SD RBR/DBD EA v2.2 (MetaTrader 5) + Panel Kontrol
+# PAC ZONE EA v3.0 (MetaTrader 5) + Panel Kontrol
 
-EA Supply & Demand untuk MT5, dibuat untuk **XAUUSD M1**.
+EA Supply & Demand untuk MT5 dengan strategi **PAC (Pivot And Control)** dari materi *Gold Scalping Intensive* Day 1–5. Dibuat untuk **XAUUSD**, dipasang di chart **M1**.
 
-- **Base dari Drop-Base-Drop (DBD)** menjadi zona **Sell**. High tertinggi base (wick ikut dihitung) menjadi **Ceiling**.
-- **Base dari Rally-Base-Rally (RBR)** menjadi zona **Buy**. Low terendah base (wick ikut dihitung) menjadi **Floor**.
+- **Control** = base yang mengontrol harga. Harus berupa **RBR** (lantai / Floor, area Buy) atau **DBD** (atap / Ceiling, area Sell). Wick ikut dihitung.
+- **Pivot** = pantulan V (buy) atau Λ (sell) yang menyentuh control. Base yang sudah menghasilkan pivot adalah control yang benar.
 - Sell Limit dan Buy Limit berlapis dipasang **otomatis** (AUTO ON) atau **manual** lewat tombol di panel. Setiap order langsung membawa TP dan SL.
+
+## 0. Aturan PAC yang dijalankan EA
+
+| Aturan dari materi | Implementasi di EA | Input |
+|---|---|---|
+| TF hanya M1, M2, M3, M5. Mulai dari M1; jika area jauh, naik ke M5. Jika M5 juga jauh: "ngopi dulu" | Zona dicari di semua TF dalam daftar. Pasangan atap/lantai diambil dari TF terkecil yang **dekat** dengan harga. Jika semua jauh, EA tidak entry (status "ngopi dulu"). | `InpTFList`, `InpNearMaxPips` |
+| Ambil zona **original** (RBR datang dari bawah, DBD datang dari atas). Reaction (DBR/RBD) = agresif | Arah leg-in dicek. Zona reaction hanya dipakai jika diizinkan. | `InpAllowReaction` |
+| "Kalau banyak DBD, ambil yang ada pivotnya" | Jika ada zona yang sudah punya pivot, zona tanpa pivot dilewati | `InpPreferPivot`, `InpRequirePivot` |
+| Zona berjauhan: ambil yang terdekat. Berdekatan: digabung | Zona terdekat ke harga dipilih, lalu zona yang berdempetan digabung | `InpZonePick`, `InpMergeGapATR` |
+| Zona maksimal hari ini / kemarin | Zona lebih lama dari batas hari tidak dipakai | `InpZoneMaxDays` |
+| Distal (Ceiling/Floor) tersentuh = area **gugur** | Zona yang distalnya sudah tersentuh dibuang, lalu EA mencari area baru | - |
+| "Perlu terus update, kalau berubah ganti pending order" | Selama belum ada posisi, setiap candle baru zona dideteksi ulang. Jika berubah, pending dihapus dan dipasang ulang. | `InpUpdateBetterZone` |
+| Buffer zone = **30% lebar area** di luar distal | CL = 7.5% range (= 30% × 25%) | `InpCLPct` |
+| Cut loss hanya jika **body candle close** melewati CL, di **TF yang sama** dengan PAC | `CL_CANDLE_CLOSE` memakai TF zona (bukan TF chart) | `InpCLMode` |
+| SL hanya pengaman, minimal 1:1 lebar area | SL broker 33.5% range = 1.34× lebar area | `InpSLPct` |
+| Lot "ketahanan 5000 pips per layer": balance / 50.000 | Mode lot **TAHAN** (default). 1000 USD → 0.02 lot; 5000 USC → 0.10 lot | `InpLotMode`, `InpDurPips` |
+| Lot sama di semua layer, 3–6 layer cukup | Default 5 layer, pengali `1` | `InpLayers`, `InpMultList` |
+| Rugi CL sebaiknya 3–5% per plan | Panel menampilkan **CL ~x%** (oranye jika > 5%) | - |
+| Area ideal 50–70 pips. > 100 pips: kecilkan lot / maks 3 layer | Area > 100 pips: lot dikali 0.5 | `InpAreaWidePips`, `InpWideLotFactor` |
+| Area > 200 pips atau > 20% ATR Daily: jangan diambil, atau ambil setengah yang lebih dalam | `WIDE_SKIP` (default) atau `WIDE_HALF` (layer hanya di setengah area yang lebih dalam) | `InpAreaMaxPips`, `InpAreaMaxDATRPct`, `InpTooWideMode` |
+| TP di tengah, atau sebelum **opposing zone** terdekat | `TP_MIDDLE` (default) atau `TP_OPPOSING` (TP sebelum zona lawan dari semua TF) | `InpTPMode`, `InpOppOffsetPips` |
+| Semua layer terisi: TP pindah ke proximal | Jika layer > 3 dan layer terakhir terisi, TP semua posisi pindah ke Entry (proximal) | `InpTPShiftEnable`, `InpTPShiftMinLayers` |
+| Re-entry dianjurkan | Setelah TP, layer di zona yang sama dipasang lagi selama zona masih hidup | `InpReuseZone` |
+| Maksimal 3 pantulan; sesudahnya tidak entry, atau hanya 2 layer terakhir dengan lot kecil ("tiket nonton") | Pantulan di garis Entry dihitung. Pada batas: `TOUCH_SKIP` atau `TOUCH_LAST2` | `InpMaxTouches`, `InpTouchMode`, `InpLast2LotFactor` |
+| **Trending**: jika salah satu atap/lantai tidak ada, entry searah trend saja, TP 1:1 lebar area | Hanya satu sisi yang dipasang. Atap/lantai lawan dibuat **virtual** = 4× tinggi base, sehingga TP tengah = 1:1 lebar area (sesuai contoh Day 5) | `InpTrendSingleSide` |
+| Tidak trading 30 menit sebelum/sesudah berita high impact USD | Filter berita (bagian 4a) | `InpUseNewsFilter` |
+
+**Default yang berubah dari v2.2:** layer 7 → **5**, pengali `1,1,1,2,2,3,3` → **`1`**, mode lot FIXED → **TAHAN 5000 pips**, deteksi kini multi-TF (`InpTF` diganti `InpTFList`).
 
 ## 1. Rumus level
 
@@ -50,10 +78,10 @@ Jika jumlah layer **lebih dari 3** (`InpTPShiftMinLayers`) dan harga mencapai **
 ## 2. Panel
 
 ```
-[● AUTO ON]  SD ZONE EA          M1 · 00:10  [Help] [-]
-[% RISK][PIPS][FIXED]   LAYERS : [▼][  7  ][▲]
-Lot      [▼][ 0.10 ][▲]   0.10 ~ 0.30 lot / layer
-Mult/Layer : [1,1,1,2,2,3,3]   Total: 1.30 lot
+[● AUTO ON]  PAC ZONE EA         M1 · 00:10  [Help] [-]
+[%RISK][PIPS][FIXED][TAHAN] LAYERS : [▼][  5  ][▲]
+Tahan pips [▼][ 5000 ][▲]  0.02 ~ 0.02 lot / layer
+Mult/Layer : [1]          Total: 0.10 lot | CL ~2.1%
 ┌ ▲ BUY LIMIT ──────────┐ ┌ ▼ SELL LIMIT ─────────┐
 │ Floor    [3667.91][A] │ │ Ceiling  [3681.25][A] │
 │ Entry    [3671.25]    │ │ Entry    [3677.92]    │
@@ -65,7 +93,9 @@ Mult/Layer : [1,1,1,2,2,3,3]   Total: 1.30 lot
 [ CLOSE ALL POSITIONS [0]                  ][SET]
 [ DELETE PENDING ORDERS [14]                    ]
 [ DELETE PO BUY [7]     ][ DELETE PO SELL [7]   ]
-[✓] Unlock Lines
+[✓] Unlock Lines   Setup siap
+Range 13.34 | Jarak layer 0.83 | Spread 0.20 | CL: close M1
+PAC M1 | S: ORI M1 piv1 t0/3 | B: ORI M1 piv2 t1/3 | Area 33p
 ● RUNNING TRADES                                [-]
 ● EVENTS HIGH IMPACT          Zona Waktu: WIB   [-]
   Filter berita ON: 30 mnt sebelum / 30 mnt sesudah
@@ -79,7 +109,7 @@ Mult/Layer : [1,1,1,2,2,3,3]   Total: 1.30 lot
 | **M1 · 00:10** | Timeframe chart dan hitung mundur sampai candle berikutnya |
 | **Help** | Menampilkan panduan singkat di samping panel |
 | **-** | Minimize atau tampilkan kembali panel (panel utama dan Running Trades masing-masing punya tombolnya sendiri) |
-| **% RISK / PIPS / FIXED** | Mode lot (lihat bagian 3) |
+| **% RISK / PIPS / FIXED / TAHAN** | Mode lot (lihat bagian 3) |
 | **LAYERS** | Jumlah layer per sisi, dari 1 sampai 20 |
 | **Lot / Risk % / $ / Pip** | Nilai dasar lot. Labelnya berubah sesuai mode. |
 | **Mult/Layer** | Pengali lot tiap layer. Contoh `1,1,1,2,2,3,3` dengan lot 0.10 menghasilkan 0.10, 0.10, 0.10, 0.20, 0.20, 0.30, 0.30. Jika jumlah angka lebih sedikit dari jumlah layer, angka terakhir dipakai untuk layer sisanya. |
@@ -91,6 +121,7 @@ Mult/Layer : [1,1,1,2,2,3,3]   Total: 1.30 lot
 | **DELETE PENDING ORDERS [n]** | Menghapus semua pending order EA |
 | **DELETE PO BUY / SELL [n]** | Menghapus pending order Buy saja atau Sell saja |
 | **Unlock Lines** | Garis Ceiling dan Floor di chart bisa digeser dengan mouse. Hasil geseran langsung menjadi harga manual. |
+| **Baris PAC** | TF zona, ORI/REA (original/reaction), `piv` = jumlah pivot, `t` = jumlah pantulan / batas, TREND BUY/SELL, lebar area dalam pips, `(1/2)` = mode setengah area, `lotx` = pengali lot area lebar, `TP opp` = TP memakai opposing zone, `jauh` = area jauh dari harga |
 | **Running Trades** | Daftar posisi berjalan (arah, lot, harga open, profit/loss) dan totalnya |
 | **Events High Impact** | Daftar berita high impact USD dalam waktu WIB, dengan status filter berita (lihat bagian 4a) |
 
@@ -100,25 +131,28 @@ Isian panel disimpan ke file dan dipulihkan saat ganti timeframe atau saat MT5 d
 
 | Mode | Isi kolom | Rumus lot layer ke-n |
 |---|---|---|
+| **TAHAN** (default) | Ketahanan pips per layer | `Balance ÷ (pips × nilai 1 pip untuk 1 lot) × Mult[n]`. 5000 pips pada XAUUSD (1 pip = 0.10, nilai $10/lot) = balance ÷ 50.000. Tombol ▲▼ naik/turun 500. |
 | **FIXED** | Lot dasar | `Lot × Mult[n]` |
 | **PIPS** | Nilai $ per pip | `($/pip ÷ nilai 1 pip untuk 1 lot) × Mult[n]`. Ukuran 1 pip diatur di `InpPipSize` (default 0.10 untuk XAUUSD). |
 | **% RISK** | Risiko % balance | Lot dihitung supaya total rugi **semua layer** jika Stoploss (atau CL pada mode `CL_AS_SL`) kena ≈ X% balance, dengan perbandingan sesuai Mult/Layer |
 
-Lot dibulatkan ke step lot broker dan dibatasi oleh `InpMaxLot`. Jika hasil hitungan lebih kecil dari lot minimal, panel menampilkan **(min lot!)**.
+Pada mode TAHAN, FIXED, dan PIPS, lot dikali `InpWideLotFactor` jika area lebih dari `InpAreaWidePips`. Lot dibulatkan ke step lot broker dan dibatasi oleh `InpMaxLot`. Jika hasil hitungan lebih kecil dari lot minimal, panel menampilkan **(min lot!)**.
 
 ## 4. Cara kerja AUTO
 
-1. Setiap candle baru di `InpTF`, EA mencari pola:
-   - *Leg*: candle dengan body ≥ `InpLegBodyATR` × ATR dan body/range ≥ `InpLegBodyRatio`.
-   - *Base*: 1 sampai `InpBaseMax` candle kecil.
-   - Zona dibuang jika sudah ditembus. Jika `InpRequireFresh` aktif, zona yang sudah pernah disentuh juga dibuang.
-2. EA mengambil zona DBD di atas harga dan zona RBR di bawah harga. Floor atau Ceiling yang diisi manual selalu didahulukan.
-3. Layer dibagi rata dari Entry sampai Ceiling/Floor (`InpLayerCoverPct`), lalu dipasang sebagai Sell Limit dan Buy Limit bersamaan.
-4. Jika level berubah karena zona baru, isian panel diubah, atau harga manual diganti, dan belum ada posisi terbuka, pending lama dihapus dan dipasang ulang sesuai level baru.
-5. **Selama ada posisi terbuka, level dikunci.** Perubahan di panel baru diterapkan setelah semua posisi selesai.
-6. Setelah posisi satu sisi tertutup (TP, CL, SL, atau manual), sisi itu tidak dipasang lagi:
-   - Jika levelnya auto, zona ditandai terpakai dan EA mencari zona baru.
-   - Jika levelnya manual, ganti harga Floor/Ceiling atau tekan tombol BUY/SELL LIMIT untuk memasang lagi.
+1. Setiap candle baru (TF pertama di `InpTFList`), EA memindai setiap TF dalam daftar:
+   - *Base*: 1 sampai `InpBaseMax` candle kecil (body/range ≤ `InpBaseBodyRatio` atau body ≤ `InpBaseBodyATR` × ATR).
+   - *Leg-out*: candle pertama sesudah base kuat (`InpLegBodyATR`, `InpLegBodyRatio`), dan dalam `InpLegMaxBars` candle harga close menjauh ≥ `InpLegOutATR` × ATR.
+   - *Leg-in*: gerakan menuju base dalam `InpLegMaxBars` candle sebelumnya (≥ `InpLegInATR` × ATR). Searah leg-out = **original**, berlawanan = **reaction**.
+   - Distal sudah tersentuh = gugur. Kunjungan harga ke base yang memantul dihitung sebagai **pivot**.
+2. Pemilihan zona: DBD di atas harga (atap) dan RBR di bawah harga (lantai), mulai dari TF terkecil. Pasangan dari TF terkecil yang dekat dengan harga dipakai. Jika hanya satu sisi ada, mode **trending** (satu sisi, TP 1:1). Floor atau Ceiling yang diisi manual selalu didahulukan.
+3. Layer dibagi rata dari Entry (proximal) sampai Ceiling/Floor (`InpLayerCoverPct`), lalu dipasang sebagai Sell Limit dan Buy Limit bersamaan.
+4. Jika level berubah (zona baru, isian panel diubah, harga manual diganti) dan belum ada posisi, pending lama dihapus dan dipasang ulang.
+5. **Selama ada posisi terbuka, level dikunci.** Perubahan baru diterapkan setelah semua posisi selesai.
+6. Setelah posisi satu sisi tertutup:
+   - **TP biasa**: zona masih hidup, layer dipasang lagi (re-entry) sampai batas pantulan tercapai (`InpReuseZone`).
+   - **CL / SL / TP pindah ke proximal** (distal sudah tersentuh): zona ditandai terpakai dan EA mencari zona baru.
+   - **Ditutup manual** (CLOSE ALL): sisi itu tidak dipasang lagi sampai level berubah atau tombol BUY/SELL LIMIT ditekan.
 
 ## 4a. Filter berita
 
@@ -143,15 +177,18 @@ Lot dibulatkan ke step lot broker dan dibatasi oleh `InpMaxLot`. Jika hasil hitu
 
 1. Di MT5 buka **File → Open Data Folder → MQL5 → Experts**, lalu salin `SD_RBR_DBD_EA.mq5` ke folder itu.
 2. Buka file di **MetaEditor**, lalu tekan **F7 (Compile)**. Pastikan hasilnya 0 error.
-3. Pasang EA di chart **XAUUSD M1** dan aktifkan **Algo Trading**.
+3. Pasang EA di chart **XAUUSD M1** dan aktifkan **Algo Trading**. Zona tetap dicari di M1–M5 apa pun TF chart-nya, tetapi hitung mundur candle di panel mengikuti TF chart.
 4. Gunakan akun **Hedging**.
 5. Jika panel terlalu kecil atau terlalu besar, ubah `InpPanelScale`. Posisi panel diatur dengan `InpPanelX` dan `InpPanelY`.
 
 ## 6. Batasan yang perlu diketahui
 
-- Daftar zona terpakai disimpan di memori. Setelah EA dimuat ulang, layer yang pernah terisi lalu tertutup bisa dipasang lagi jika levelnya masih sama.
-- Deteksi memakai candle leg tunggal. Leg yang terdiri dari beberapa candle kecil tidak terdeteksi sebagai leg.
+- **Ambang deteksi adalah perkiraan.** Materi PAC tidak memberi angka pasti untuk "candle base" atau "leg kuat", sehingga nilai default (`InpBaseBodyRatio`, `InpLegBodyATR`, `InpLegOutATR`, `InpLegInATR`, `InpMergeGapATR`) perlu disetel. Bandingkan kotak zona di chart dengan zona yang Anda tandai sendiri.
+- "Dekat dengan harga" tidak didefinisikan di materi. Default `InpNearMaxPips = 0` berarti zona dari M1 selalu dianggap dekat. Isi misalnya 150 jika ingin EA naik ke M5 saat area M1 jauh.
+- Pantulan dihitung di garis Entry (proximal) pada TF zona, sejak leg-out selesai.
+- Daftar zona terpakai disimpan di memori. Setelah EA dimuat ulang, zona yang pernah kena CL bisa dipakai lagi jika masih hidup.
 - Filter spread, jam, berita, dan rugi harian hanya berlaku untuk AUTO. Tombol manual selalu dijalankan.
 - Jika pending sisi yang sedang punya posisi terhapus karena berita, layer itu tidak dipasang lagi sampai posisinya selesai.
 - Setelah tombol DELETE PO ditekan, AUTO tidak memasang ulang sisi itu sampai level berubah atau tombol BUY/SELL LIMIT ditekan.
-- Uji dulu di **Strategy Tester** (mode *Every tick based on real ticks*, aktifkan *Visual mode* untuk melihat panel), lalu di akun demo.
+- Kode belum dikompilasi di MetaEditor (tidak tersedia di lingkungan pembuatan). Tekan F7 dan kirim pesan error jika ada.
+- Uji dulu di **Strategy Tester** (mode *Every tick based on real ticks*, aktifkan *Visual mode* untuk melihat panel), lalu di akun demo. Kalender berita tidak tersedia di tester.
