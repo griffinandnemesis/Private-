@@ -13,7 +13,7 @@
 //|  daftar berita high impact (WIB) + filter berita untuk AUTO.      |
 //+------------------------------------------------------------------+
 #property copyright   "SD Zone EA"
-#property version     "2.10"
+#property version     "2.20"
 #property description "Deteksi zona RBR (Buy) dan DBD (Sell), Buy/Sell Limit berlapis otomatis atau manual,"
 #property description "TP di garis tengah, Cut Loss & Stoploss, dengan panel kontrol di chart."
 
@@ -97,6 +97,8 @@ input bool            InpDeleteSideOnClose = true;        // Hapus pending sisi 
 input bool            InpCancelAllOnSL     = true;        // Jika CL / SL kena, hapus semua pending (dua sisi)
 input int             InpPendingExpiryMin  = 0;           // Kedaluwarsa pending (menit, 0 = tidak)
 input int             InpDeviationPoints   = 50;          // Deviasi harga (points)
+input bool            InpTPShiftEnable     = true;        // Pindahkan TP ke garis Entry jika layer terakhir terisi
+input int             InpTPShiftMinLayers  = 3;           // Aturan pindah TP berlaku jika jumlah layer lebih dari X
 
 input group "=== Filter (AUTO) ==="
 input double          InpMaxSpread         = 0.40;        // Spread maksimal saat memasang order (harga, 0 = off)
@@ -229,6 +231,12 @@ string   g_txtFloor = "~", g_txtCeil = "~";
 int      g_lastNewsY = -1;
 bool     g_minNews = false;
 bool     g_sellDone = false, g_buyDone = false;   // sisi sudah selesai untuk setup ini
+
+//--- data layer saat order dipasang (untuk aturan pindah TP)
+int      g_plLayersSell = 0, g_plLayersBuy = 0;
+double   g_plLastSell = 0, g_plLastBuy = 0;      // harga layer terakhir (dekat Ceiling/Floor)
+double   g_plEntrySell = 0, g_plEntryBuy = 0;    // harga garis Entry
+bool     g_tpShiftSell = false, g_tpShiftBuy = false;
 
 //--- berita
 struct SNews
@@ -960,9 +968,21 @@ int PlaceSide(const int side, const bool manual)
         {
          placed++;
          if(side < 0)
-           { g_sellPlaced[i] = true; g_placedClSell = g_clSell; }
+           {
+            g_sellPlaced[i] = true;
+            g_placedClSell  = g_clSell;
+            g_plLayersSell  = g_layers;
+            g_plLastSell    = g_sellPx[g_layers - 1];
+            g_plEntrySell   = g_areaSell;
+           }
          else
-           { g_buyPlaced[i] = true; g_placedClBuy = g_clBuy; }
+           {
+            g_buyPlaced[i] = true;
+            g_placedClBuy  = g_clBuy;
+            g_plLayersBuy  = g_layers;
+            g_plLastBuy    = g_buyPx[g_layers - 1];
+            g_plEntryBuy   = g_areaBuy;
+           }
         }
       else
         {
@@ -1029,6 +1049,96 @@ void CheckCutLoss(const int posS, const int posB)
          ClosePositions(+1);
         }
      }
+  }
+
+//+------------------------------------------------------------------+
+//| Aturan pindah TP: jika layer terakhir (di Ceiling/Floor) terisi, |
+//| TP semua posisi sisi itu dipindah ke garis Entry Sell/Buy        |
+//+------------------------------------------------------------------+
+void TPShiftSide(const int side, const int pos)
+  {
+   if(pos == 0)
+     {
+      if(side < 0)
+         g_tpShiftSell = false;
+      else
+         g_tpShiftBuy = false;
+      return;
+     }
+   int    n       = (side < 0) ? g_plLayersSell : g_plLayersBuy;
+   double lastPx  = (side < 0) ? g_plLastSell   : g_plLastBuy;
+   double entryPx = (side < 0) ? g_plEntrySell  : g_plEntryBuy;
+   if(n <= InpTPShiftMinLayers || n < 2 || lastPx <= 0 || entryPx <= 0)
+      return;
+
+   bool active = (side < 0) ? g_tpShiftSell : g_tpShiftBuy;
+   if(!active)
+     {
+      //--- deteksi layer terakhir sudah terisi (dari komentar, atau dari harga open)
+      string lc  = LayerComment(side, n - 1);
+      double tol = MathMax(MathAbs(lastPx - entryPx) / (n - 1) * 0.5, 5 * _Point);
+      for(int i = PositionsTotal() - 1; i >= 0 && !active; i--)
+        {
+         ulong tk = PositionGetTicket(i);
+         if(tk == 0)
+            continue;
+         if(PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != InpMagic)
+            continue;
+         bool isSell = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL);
+         if(isSell != (side < 0))
+            continue;
+         double op = PositionGetDouble(POSITION_PRICE_OPEN);
+         if(PositionGetString(POSITION_COMMENT) == lc ||
+            (side < 0 && op >= lastPx - tol) || (side > 0 && op <= lastPx + tol))
+            active = true;
+        }
+      if(!active)
+         return;
+      if(side < 0)
+         g_tpShiftSell = true;
+      else
+         g_tpShiftBuy = true;
+      PrintFormat("Layer terakhir %s terisi: TP semua posisi %s dipindah ke garis Entry %s",
+                  (side < 0 ? "SELL" : "BUY"), (side < 0 ? "Sell" : "Buy"), P(entryPx));
+      SaveState();
+     }
+
+   //--- pindahkan TP (atau tutup jika harga sudah melewati garis Entry)
+   double tp   = NormPrice(entryPx);
+   double tick = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   if(tick <= 0)
+      tick = _Point;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+     {
+      ulong tk = PositionGetTicket(i);
+      if(tk == 0)
+         continue;
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol || PositionGetInteger(POSITION_MAGIC) != InpMagic)
+         continue;
+      bool isSell = (PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL);
+      if(isSell != (side < 0))
+         continue;
+      if(MathAbs(PositionGetDouble(POSITION_TP) - tp) < tick / 2)
+         continue;
+      if((side < 0 && ask <= tp) || (side > 0 && bid >= tp))
+        {
+         if(!trade.PositionClose(tk))
+            PrintFormat("Gagal tutup posisi #%I64u di garis Entry: %u %s", tk, trade.ResultRetcode(), trade.ResultRetcodeDescription());
+        }
+      else
+         if(!trade.PositionModify(tk, PositionGetDouble(POSITION_SL), tp))
+            PrintFormat("Gagal pindah TP posisi #%I64u: %u %s", tk, trade.ResultRetcode(), trade.ResultRetcodeDescription());
+     }
+  }
+
+void CheckTPShift(const int posS, const int posB)
+  {
+   if(!InpTPShiftEnable)
+      return;
+   TPShiftSide(-1, posS);
+   TPShiftSide(+1, posB);
   }
 
 void ProcessEvents(const int posS, const int posB)
@@ -1306,6 +1416,14 @@ void SaveState()
    FileWriteString(h, "minnews="   + (g_minNews ? "1" : "0") + "\n");
    FileWriteString(h, "selldone="  + (g_sellDone ? "1" : "0") + "\n");
    FileWriteString(h, "buydone="   + (g_buyDone ? "1" : "0") + "\n");
+   FileWriteString(h, "plns="      + IntegerToString(g_plLayersSell) + "\n");
+   FileWriteString(h, "plnb="      + IntegerToString(g_plLayersBuy) + "\n");
+   FileWriteString(h, "pllasts="   + DoubleToString(g_plLastSell, _Digits) + "\n");
+   FileWriteString(h, "pllastb="   + DoubleToString(g_plLastBuy, _Digits) + "\n");
+   FileWriteString(h, "plents="    + DoubleToString(g_plEntrySell, _Digits) + "\n");
+   FileWriteString(h, "plentb="    + DoubleToString(g_plEntryBuy, _Digits) + "\n");
+   FileWriteString(h, "tpss="      + (g_tpShiftSell ? "1" : "0") + "\n");
+   FileWriteString(h, "tpsb="      + (g_tpShiftBuy ? "1" : "0") + "\n");
    FileWriteString(h, "clsell="    + DoubleToString(g_placedClSell, _Digits) + "\n");
    FileWriteString(h, "clbuy="     + DoubleToString(g_placedClBuy, _Digits) + "\n");
    FileWriteString(h, "sig="       + g_placedSig + "\n");
@@ -1350,6 +1468,14 @@ void LoadState()
       else if(k == "minnews")  g_minNews = (v == "1");
       else if(k == "selldone") g_sellDone = (v == "1");
       else if(k == "buydone")  g_buyDone = (v == "1");
+      else if(k == "plns")     g_plLayersSell = (int)d;
+      else if(k == "plnb")     g_plLayersBuy = (int)d;
+      else if(k == "pllasts")  g_plLastSell = d;
+      else if(k == "pllastb")  g_plLastBuy = d;
+      else if(k == "plents")   g_plEntrySell = d;
+      else if(k == "plentb")   g_plEntryBuy = d;
+      else if(k == "tpss")     g_tpShiftSell = (v == "1");
+      else if(k == "tpsb")     g_tpShiftBuy = (v == "1");
       else if(k == "clsell")   g_placedClSell = d;
       else if(k == "clbuy")    g_placedClBuy = d;
       else if(k == "sig")      g_placedSig = v;
@@ -1840,6 +1966,7 @@ void BuildPanel()
          "DELETE PO : hapus pending order (semua / Buy / Sell)",
          "Unlock Lines : garis Ceiling/Floor bisa digeser di chart",
          "SET : atur Entry %, TP %, CL %, SL %",
+         "Layer > " + IntegerToString(InpTPShiftMinLayers) + " & layer terakhir terisi: TP pindah ke garis Entry",
          "EVENTS : berita high impact (waktu " + InpNewsTZLabel + "), AUTO berhenti",
          "         " + IntegerToString(InpNewsBeforeMin) + " mnt sebelum s/d " + IntegerToString(InpNewsAfterMin) + " mnt sesudah berita",
          "Tombol - : minimize panel"
@@ -2103,6 +2230,10 @@ void UpdatePanel(const string why, const bool edits = false)
       string st = (why != "") ? why : g_status;
       if(!g_autoOn)
          st = "AUTO OFF | " + st;
+      if(g_tpShiftSell)
+         st = "TP Sell -> Entry " + P(g_plEntrySell) + " | " + st;
+      if(g_tpShiftBuy)
+         st = "TP Buy -> Entry " + P(g_plEntryBuy) + " | " + st;
       SetText("STAT", st);
       double spread = SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID);
       double gap = (g_lvBasic && g_layers > 1) ? g_range * g_entryPct / 100.0 * InpLayerCoverPct / 100.0 / (g_layers - 1) : 0;
@@ -2385,6 +2516,7 @@ void OnTick()
    CheckCutLoss(posS, posB);
    CountOrders(posS, posB, penS, penB);
    ProcessEvents(posS, posB);
+   CheckTPShift(posS, posB);
 
    bool exposure = (posS + posB) > 0;
    if(!exposure)

@@ -1,4 +1,4 @@
-# SD RBR/DBD EA v2.1 (MetaTrader 5) + Panel Kontrol
+# SD RBR/DBD EA v2.2 (MetaTrader 5) + Panel Kontrol
 
 EA Supply & Demand untuk MT5, dibuat untuk **XAUUSD M1**.
 
@@ -30,6 +30,15 @@ Hasilnya Entry 3677.92 / 3671.25, TP 3674.58, Cut Loss 3682.25 / 3666.91, Stoplo
 - Jika hanya **1 layer**, order diletakkan **tepat di garis Entry Sell / Entry Buy**.
 - `InpLayerCoverPct` mengatur sebaran. Pada nilai 100, layer terakhir tepat di Ceiling/Floor. Pada nilai 80, layer terakhir di 80% kedalaman area.
 - Jarak antar layer ditampilkan di baris status panel.
+
+### Aturan pindah TP saat layer terakhir terisi
+Jika jumlah layer **lebih dari 3** (`InpTPShiftMinLayers`) dan harga mencapai **layer terakhir** (dekat Ceiling/Floor) sampai layer itu terisi:
+- TP **semua posisi** yang terbuka di sisi itu dipindah dari garis tengah ke **garis Entry**. Untuk Sell ke garis Entry Sell, untuk Buy ke garis Entry Buy.
+- Posisi layer 1 tertutup sekitar impas, sedangkan layer yang lebih dalam (lot lebih besar) tertutup dengan profit. Dengan begitu posisi keluar lebih cepat saat harga berbalik.
+- Stoploss dan Cut Loss tidak berubah.
+- Jika saat TP mau dipindah harga ternyata sudah melewati garis Entry, posisi langsung ditutup.
+- Panel menampilkan status `TP Sell -> Entry ...` atau `TP Buy -> Entry ...`.
+- Matikan dengan `InpTPShiftEnable = false`.
 
 ### Cut Loss vs Stoploss (`InpCLMode`)
 - **Stoploss** dikirim ke broker sebagai SL setiap order. Ini pengaman terakhir.
