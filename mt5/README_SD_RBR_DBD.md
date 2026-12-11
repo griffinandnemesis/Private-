@@ -32,6 +32,19 @@ EA Supply & Demand untuk MT5 dengan strategi **PAC (Pivot And Control)** dari ma
 | **Trending**: jika salah satu atap/lantai tidak ada, entry searah trend saja, TP 1:1 lebar area | Hanya satu sisi yang dipasang. Atap/lantai lawan dibuat **virtual** = 4× tinggi base, sehingga TP tengah = 1:1 lebar area (sesuai contoh Day 5) | `InpTrendSingleSide` |
 | Tidak trading 30 menit sebelum/sesudah berita high impact USD | Filter berita (bagian 4a) | `InpUseNewsFilter` |
 
+## 0. Perubahan v3.13 (setting diringkas)
+
+Jendela setting sekarang hanya berisi 36 input dalam 6 grup:
+
+1. **UTAMA**: AUTO, Sell/Buy on-off, Magic.
+2. **LOT & LAYER**: mode lot, jumlah layer, pengali, lot FIXED / % RISK / TAHAN, lot maks, ukuran pip.
+3. **LEVEL**: Entry 25%, TP 50%, Cut Loss, Stoploss, range minimal.
+4. **ZONA RBR / DBD**: daftar TF, zona reaction, wajib pivot, maks sentuhan, mode trend, umur zona.
+5. **FILTER**: spread, berita, jam trading, batas rugi harian.
+6. **TAMPILAN**: panel, skala, tampilkan semua zona, zona waktu.
+
+Input lain (deteksi base/leg, ZigZag, warna, dsb.) dikunci di kode dengan nilai yang sama seperti v3.12, jadi hasil trading tidak berubah. Input yang dikunci dan disebut di bagian lain README ini tetap berlaku sebagai nilai tetap.
+
 ## 0. Perubahan v3.12 (alasan di panel)
 
 - Jika tidak ada pasangan Ceiling/Floor, baris status panel menulis alasannya, contoh `S0/B2 | M1: tdk ada DBD (Ceiling)`:

@@ -19,12 +19,14 @@
 //|     warna pudar = ditolak filter), untuk dibandingkan iScalp Pro. |
 //|  v3.12: panel menulis alasan tidak ada Ceiling/Floor; perbaikan |
 //|     teks "Label" kosong di panel.                                |
+//|  v3.13: setting diringkas jadi 36 input (6 grup); sisanya nilai |
+//|     tetap di kode (nilai default sama).                          |
 //|  Panel: mode lot % RISK / PIPS / FIXED / TAHAN, layer, pengali    |
 //|  lot per layer, Floor/Ceiling auto atau manual, tombol manual     |
 //|  Buy / Sell Limit, Close All, Delete PO, Running Trades, berita.  |
 //+------------------------------------------------------------------+
 #property copyright   "SD Zone EA"
-#property version     "3.12"
+#property version     "3.13"
 #property description "Scalping PAC (Pivot And Control): zona RBR (Buy) dan DBD (Sell), Buy/Sell Limit berlapis,"
 #property description "TP di garis tengah / opposing zone, Cut Loss buffer 30% & Stoploss pengaman, panel kontrol."
 
@@ -81,138 +83,131 @@ enum ENUM_TOUCH_MODE
 //+------------------------------------------------------------------+
 //| Input                                                            |
 //+------------------------------------------------------------------+
-input group "=== Umum ==="
-input long            InpMagic            = 250611;       // Magic number
-input string          InpComment          = "SDZ";        // Prefix komentar order
+input group "=== 1. UTAMA ==="
 input bool            InpAutoTrade        = true;         // AUTO ON saat EA dipasang
+input bool            InpTradeSell        = true;         // AUTO: pasang Sell Limit (zona DBD)
+input bool            InpTradeBuy         = true;         // AUTO: pasang Buy Limit (zona RBR)
+input long            InpMagic            = 250611;       // Magic number
 
-input group "=== PAC: Timeframe ==="
-input string          InpTFList           = "M1,M2,M3,M5"; // Urutan TF pencarian zona (dahulukan M1, naik s/d M5)
-input double          InpNearMaxPips      = 0;            // Area dianggap "dekat" jika jarak harga ke Entry <= X pips (0 = off)
-input bool            InpTrendSingleSide  = false;        // Trending: jika atap/lantai tidak ada, entry searah saja (TP 1:1)
+input group "=== 2. LOT & LAYER ==="
+input ENUM_LOT_MODE   InpLotMode          = LOT_DUR;      // Mode lot
+input int             InpLayers           = 5;            // Jumlah layer per sisi (1-20, PAC: 3-6)
+input string          InpMultList         = "1";          // Pengali lot per layer (dipisah koma, contoh 1,1,1,2)
+input double          InpFixedLot         = 0.01;         // FIXED: lot dasar
+input double          InpRiskPercent      = 2.0;          // % RISK: total risiko per sisi (% balance)
+input double          InpDurPips          = 5000;         // TAHAN: ketahanan pips per layer (balance / 50.000 = lot)
+input double          InpMaxLot           = 5.0;          // Lot maksimal per order
+input double          InpPipSize          = 0.10;         // Ukuran 1 pip (harga, XAUUSD umumnya 0.10)
 
-input group "=== PAC: Deteksi Control (Base RBR / DBD) ==="
-input int             InpLookback         = 1500;         // Jumlah bar yang dipindai per TF
-input int             InpZoneMaxDays      = 1;            // Umur zona: hari ini + X hari ke belakang (0 = tanpa batas)
-input int             InpMaxZoneAgeBars   = 0;            // Umur zona maksimal (bar, 0 = tanpa batas)
-input int             InpATRPeriod        = 14;           // Periode ATR
-input int             InpBaseMin          = 1;            // Base: jumlah candle minimal
-input int             InpBaseMax          = 6;            // Base: jumlah candle maksimal (zig-zag)
-input double          InpBaseBodyRatio    = 0.5;          // Base: body/range candle maksimal (0-1)
-input double          InpBaseBodyATR      = 0.5;          // Base: body maksimal (x ATR)
-input double          InpBaseMaxHeightATR = 0.0;          // Base: tinggi zona maksimal (x ATR, 0 = off)
-input double          InpLegBodyATR       = 0.8;          // Leg-out: body candle pertama minimal (x ATR)
-input double          InpLegBodyRatio     = 0.55;         // Leg-out: body/range candle pertama minimal (0-1)
-input int             InpLegMaxBars       = 6;            // Leg (rally/drop): jumlah candle maksimal
-input bool            InpZoneLegWick      = true;         // Wick candle leg-out pertama ikut masuk zona
-input double          InpLegOutATR        = 1.0;          // Leg-out: close menjauh dari base minimal (x ATR)
-input double          InpLegInATR         = 1.0;          // Leg-in: gerakan menuju base minimal (x ATR)
-input bool            InpRequireBreakout  = true;         // Leg-out harus close di luar base
-input bool            InpAllowReaction    = false;        // Ikutkan zona reaction DBR / RBD (agresif)
-input bool            InpPreferPivot      = true;         // Banyak zona: utamakan yang sudah ada pivotnya
-input bool            InpRequirePivot     = true;         // Hanya zona yang sudah terbukti menghasilkan pivot
-input ENUM_PIVOT_MODE InpPivotMode        = PIVOT_ZIGZAG; // Cara menghitung pivot
-input int             InpZZDepth          = 5;            // ZigZag Depth
-input int             InpZZDeviation      = 2;            // ZigZag Deviation (points)
-input int             InpZZBackstep       = 2;            // ZigZag Backstep
-input bool            InpPickLastPivot    = true;         // Pilih zona yang disentuh pivot ZigZag terakhir
-input double          InpMergeGapATR      = 0.5;          // Zona berdekatan digabung jika celah <= X ATR (0 = off)
-input ENUM_ZONE_PICK  InpZonePick         = PICK_NEAREST; // Cara memilih zona
-input bool            InpUpdateBetterZone = true;         // Update atap/lantai ke zona terbaru (tanpa posisi), ganti pending
-
-input group "=== PAC: Area & Sentuhan ==="
-input double          InpAreaWidePips     = 100;          // Area lebar (pips): lot dikecilkan (0 = off)
-input double          InpWideLotFactor    = 0.5;          // Pengali lot jika area lebar
-input double          InpAreaMaxPips      = 200;          // Area terlalu lebar (pips, 0 = off)
-input double          InpAreaMaxDATRPct   = 20;           // Area terlalu lebar jika > X% ATR Daily (0 = off)
-input ENUM_WIDE_MODE  InpTooWideMode      = WIDE_SKIP;    // Tindakan jika area terlalu lebar
-input int             InpMaxTouches       = 1;            // Maksimal sentuhan (pantulan) area (0 = tanpa batas)
-input ENUM_TOUCH_MODE InpTouchMode        = TOUCH_SKIP;   // Tindakan jika sentuhan sudah maksimal
-input double          InpLast2LotFactor   = 0.5;          // Pengali lot untuk mode 2 layer terakhir
-input bool            InpReuseZone        = true;         // Setelah TP, pasang lagi di zona yang sama (re-entry)
-
-input group "=== Level (% dari Range Ceiling - Floor) ==="
+input group "=== 3. LEVEL (% dari Range Ceiling - Floor) ==="
 input double          InpEntryZonePct     = 25.0;         // Entry: jarak dari Ceiling/Floor (%)
 input double          InpTPPct            = 50.0;         // TP: posisi dari Floor (%)
 input double          InpCLPct            = 7.5;          // Cut Loss (buffer): di luar Ceiling/Floor (%) (= 30% lebar area)
 input double          InpSLPct            = 33.5;         // Stoploss pengaman: di luar Ceiling/Floor (%)
-input ENUM_CL_MODE    InpCLMode           = CL_CANDLE_CLOSE; // Cara kerja Cut Loss
-input ENUM_TP_MODE    InpTPMode           = TP_MIDDLE;    // Target TP
-input double          InpOppOffsetPips    = 2;            // TP opposing: jarak sebelum opposing zone (pips)
-input double          InpSLExtra          = 0.0;          // Tambahan jarak Stoploss (harga)
-input double          InpSLRiskMult       = 0.0;          // >0: SL = Entry + X * (CL - Entry), menggantikan SL % (iScalp Pro: 3)
 input double          InpMinRange         = 20.0;         // Range minimal Ceiling-Floor (HARGA, untuk XAUUSD; EURUSD mis. 0.0010)
-input double          InpMaxRange         = 0.0;          // Range maksimal (harga, 0 = tanpa batas)
-input double          InpMinTPDistance    = 1.0;          // Jarak minimal Entry ke TP (harga, untuk level auto)
 
-input group "=== Layer & Lot (nilai awal panel) ==="
-input bool            InpTradeSell        = true;         // AUTO: pasang Sell Limit (zona DBD)
-input bool            InpTradeBuy         = true;         // AUTO: pasang Buy Limit (zona RBR)
-input int             InpLayers           = 5;            // Jumlah layer per sisi (1-20, PAC: 3-6)
-input string          InpMultList         = "1";          // Pengali lot per layer (dipisah koma, contoh 1,1,1,2)
-input double          InpLayerCoverPct    = 100.0;        // Sebaran layer di area entry (%, 100 = sampai Ceiling/Floor)
-input ENUM_LOT_MODE   InpLotMode          = LOT_DUR;      // Mode lot
-input double          InpFixedLot         = 0.01;         // FIXED: lot dasar
-input double          InpRiskPercent      = 2.0;          // % RISK: total risiko per sisi (% balance)
-input double          InpMoneyPerPip      = 1.0;          // PIPS: nilai $ per pip
-input double          InpDurPips          = 5000;         // TAHAN: ketahanan pips per layer (balance / 50.000 = lot)
-input double          InpPipSize          = 0.10;         // Ukuran 1 pip (harga, XAUUSD umumnya 0.10)
-input double          InpMaxLot           = 5.0;          // Lot maksimal per order
+input group "=== 4. ZONA RBR / DBD ==="
+input string          InpTFList           = "M1,M2,M3,M5"; // Urutan TF pencarian zona (dahulukan M1, naik s/d M5)
+input bool            InpAllowReaction    = false;        // Ikutkan zona reaction DBR / RBD (agresif)
+input bool            InpRequirePivot     = true;         // Hanya zona yang sudah terbukti menghasilkan pivot
+input int             InpMaxTouches       = 1;            // Maksimal sentuhan (pantulan) area (0 = tanpa batas)
+input bool            InpTrendSingleSide  = false;        // Trending: jika atap/lantai tidak ada, entry searah saja (TP 1:1)
+input int             InpZoneMaxDays      = 1;            // Umur zona: hari ini + X hari ke belakang (0 = tanpa batas)
 
-input group "=== Manajemen Order ==="
-input bool            InpDeleteSideOnClose = true;        // Hapus pending sisi yang sama setelah posisinya tertutup (rugi / manual)
-input bool            InpCancelAllOnSL     = true;        // Jika CL / SL kena, hapus semua pending (dua sisi)
-input int             InpPendingExpiryMin  = 0;           // Kedaluwarsa pending (menit, 0 = tidak)
-input int             InpDeviationPoints   = 50;          // Deviasi harga (points)
-input bool            InpTPShiftEnable     = true;        // Layer terakhir terisi: TP semua posisi pindah ke proximal (Entry)
-input int             InpTPShiftMinLayers  = 3;           // Aturan pindah TP berlaku jika jumlah layer lebih dari X
-
-input group "=== Filter (AUTO) ==="
+input group "=== 5. FILTER ==="
 input double          InpMaxSpread         = 0.40;        // Spread maksimal saat memasang order (harga, 0 = off)
-input bool            InpUseTimeFilter     = false;       // Gunakan filter jam (waktu server)
-input int             InpStartHour         = 1;           // Jam mulai (0-23)
-input int             InpEndHour           = 22;          // Jam selesai (0-23)
-input bool            InpDeleteOutsideHours = true;       // Hapus pending di luar jam trading
-input double          InpMaxDailyLossPct   = 0.0;         // Batas rugi harian (% equity, 0 = off)
-input bool            InpCloseOnDailyLoss  = false;       // Tutup semua posisi jika batas rugi harian kena
-
-input group "=== Filter Berita (AUTO) ==="
 input bool            InpUseNewsFilter     = true;        // AUTO berhenti di sekitar berita
 input int             InpNewsBeforeMin     = 30;          // Berhenti X menit sebelum berita
 input int             InpNewsAfterMin      = 30;          // Berhenti X menit sesudah berita
-input bool            InpNewsDeletePending = true;        // Hapus pending order saat jendela berita dimulai
-input string          InpNewsCurrency      = "USD";       // Mata uang berita
-input bool            InpNewsIncludeMedium = false;       // Ikutkan berita medium impact
-input int             InpNewsLookaheadHours = 24;         // Tampilkan berita X jam ke depan
-input int             InpNewsMaxRows       = 6;           // Baris maksimal daftar berita
+input bool            InpUseTimeFilter     = false;       // Gunakan filter jam (waktu server)
+input int             InpStartHour         = 1;           // Jam mulai (0-23)
+input int             InpEndHour           = 22;          // Jam selesai (0-23)
+input double          InpMaxDailyLossPct   = 0.0;         // Batas rugi harian (% equity, 0 = off)
+
+input group "=== 6. TAMPILAN ==="
+input bool            InpShowPanel         = true;        // Tampilkan panel
+input double          InpPanelScale        = 1.0;         // Skala panel (1.0 = normal)
+input bool            InpShowAllZones      = true;        // Gambar SEMUA zona terdeteksi (seperti iScalp Pro)
 input int             InpNewsTZHours       = 7;           // Zona waktu tampilan (jam dari GMT, WIB = 7)
 input string          InpNewsTZLabel       = "WIB";       // Nama zona waktu
 
-input group "=== Panel ==="
-input bool            InpShowPanel         = true;        // Tampilkan panel
-input int             InpPanelX            = 10;          // Posisi X panel (pixel)
-input int             InpPanelY            = 30;          // Posisi Y panel (pixel)
-input double          InpPanelScale        = 1.0;         // Skala panel (1.0 = normal)
-input int             InpRunMaxRows        = 8;           // Baris maksimal Running Trades
-input bool            InpRestorePanel      = true;        // Pulihkan isian panel terakhir saat EA dimuat ulang
-
-input group "=== Tampilan Chart ==="
-input bool            InpDraw              = true;        // Gambar zona & garis di chart
-input bool            InpShowAllZones      = true;        // Gambar SEMUA zona terdeteksi (seperti iScalp Pro)
-input int             InpShowZonesMax      = 30;          // Maksimal zona yang digambar (terdekat ke harga, 0 = semua)
-input bool            InpShowZonesChartTF  = false;       // Hanya gambar zona dari TF chart yang sedang dibuka
-input color           InpSupplyColor       = C'255,205,210'; // Warna zona DBD (Sell)
-input color           InpDemandColor       = C'200,235,225'; // Warna zona RBR (Buy)
-input color           InpSupplyWeakColor   = C'255,234,236'; // Warna zona Sell yang ditolak filter (lebih pudar)
-input color           InpDemandWeakColor   = C'228,246,240'; // Warna zona Buy yang ditolak filter (lebih pudar)
-input color           InpCeilingColor      = clrHotPink;  // Warna Ceiling
-input color           InpAreaSellColor     = clrCrimson;  // Warna Entry Sell
-input color           InpTPColor           = clrSlateBlue;// Warna TP
-input color           InpAreaBuyColor      = clrTeal;     // Warna Entry Buy
-input color           InpFloorColor        = clrLimeGreen;// Warna Floor
-input color           InpCLColor           = clrTomato;   // Warna Cut Loss
-input color           InpSLColor           = clrFireBrick;// Warna Stoploss
-input color           InpLayerColor        = clrDarkCyan; // Warna garis layer
+//--- Pengaturan lanjutan: nilai tetap (tidak tampil di jendela setting).
+//    Ubah di sini hanya jika benar-benar perlu, lalu compile ulang.
+const string          InpComment          = "SDZ";        // Prefix komentar order
+const double          InpNearMaxPips      = 0;            // Area dianggap "dekat" jika jarak harga ke Entry <= X pips (0 = off)
+const int             InpLookback         = 1500;         // Jumlah bar yang dipindai per TF
+const int             InpMaxZoneAgeBars   = 0;            // Umur zona maksimal (bar, 0 = tanpa batas)
+const int             InpATRPeriod        = 14;           // Periode ATR
+const int             InpBaseMin          = 1;            // Base: jumlah candle minimal
+const int             InpBaseMax          = 6;            // Base: jumlah candle maksimal (zig-zag)
+const double          InpBaseBodyRatio    = 0.5;          // Base: body/range candle maksimal (0-1)
+const double          InpBaseBodyATR      = 0.5;          // Base: body maksimal (x ATR)
+const double          InpBaseMaxHeightATR = 0.0;          // Base: tinggi zona maksimal (x ATR, 0 = off)
+const double          InpLegBodyATR       = 0.8;          // Leg-out: body candle pertama minimal (x ATR)
+const double          InpLegBodyRatio     = 0.55;         // Leg-out: body/range candle pertama minimal (0-1)
+const int             InpLegMaxBars       = 6;            // Leg (rally/drop): jumlah candle maksimal
+const bool            InpZoneLegWick      = true;         // Wick candle leg-out pertama ikut masuk zona
+const double          InpLegOutATR        = 1.0;          // Leg-out: close menjauh dari base minimal (x ATR)
+const double          InpLegInATR         = 1.0;          // Leg-in: gerakan menuju base minimal (x ATR)
+const bool            InpRequireBreakout  = true;         // Leg-out harus close di luar base
+const bool            InpPreferPivot      = true;         // Banyak zona: utamakan yang sudah ada pivotnya
+const ENUM_PIVOT_MODE InpPivotMode        = PIVOT_ZIGZAG; // Cara menghitung pivot
+const int             InpZZDepth          = 5;            // ZigZag Depth
+const int             InpZZDeviation      = 2;            // ZigZag Deviation (points)
+const int             InpZZBackstep       = 2;            // ZigZag Backstep
+const bool            InpPickLastPivot    = true;         // Pilih zona yang disentuh pivot ZigZag terakhir
+const double          InpMergeGapATR      = 0.5;          // Zona berdekatan digabung jika celah <= X ATR (0 = off)
+const ENUM_ZONE_PICK  InpZonePick         = PICK_NEAREST; // Cara memilih zona
+const bool            InpUpdateBetterZone = true;         // Update atap/lantai ke zona terbaru (tanpa posisi), ganti pending
+const double          InpAreaWidePips     = 100;          // Area lebar (pips): lot dikecilkan (0 = off)
+const double          InpWideLotFactor    = 0.5;          // Pengali lot jika area lebar
+const double          InpAreaMaxPips      = 200;          // Area terlalu lebar (pips, 0 = off)
+const double          InpAreaMaxDATRPct   = 20;           // Area terlalu lebar jika > X% ATR Daily (0 = off)
+const ENUM_WIDE_MODE  InpTooWideMode      = WIDE_SKIP;    // Tindakan jika area terlalu lebar
+const ENUM_TOUCH_MODE InpTouchMode        = TOUCH_SKIP;   // Tindakan jika sentuhan sudah maksimal
+const double          InpLast2LotFactor   = 0.5;          // Pengali lot untuk mode 2 layer terakhir
+const bool            InpReuseZone        = true;         // Setelah TP, pasang lagi di zona yang sama (re-entry)
+const ENUM_CL_MODE    InpCLMode           = CL_CANDLE_CLOSE; // Cara kerja Cut Loss
+const ENUM_TP_MODE    InpTPMode           = TP_MIDDLE;    // Target TP
+const double          InpOppOffsetPips    = 2;            // TP opposing: jarak sebelum opposing zone (pips)
+const double          InpSLExtra          = 0.0;          // Tambahan jarak Stoploss (harga)
+const double          InpSLRiskMult       = 0.0;          // >0: SL = Entry + X * (CL - Entry), menggantikan SL % (iScalp Pro: 3)
+const double          InpMaxRange         = 0.0;          // Range maksimal (harga, 0 = tanpa batas)
+const double          InpMinTPDistance    = 1.0;          // Jarak minimal Entry ke TP (harga, untuk level auto)
+const double          InpLayerCoverPct    = 100.0;        // Sebaran layer di area entry (%, 100 = sampai Ceiling/Floor)
+const double          InpMoneyPerPip      = 1.0;          // PIPS: nilai $ per pip
+const bool            InpDeleteSideOnClose = true;        // Hapus pending sisi yang sama setelah posisinya tertutup (rugi / manual)
+const bool            InpCancelAllOnSL     = true;        // Jika CL / SL kena, hapus semua pending (dua sisi)
+const int             InpPendingExpiryMin  = 0;           // Kedaluwarsa pending (menit, 0 = tidak)
+const int             InpDeviationPoints   = 50;          // Deviasi harga (points)
+const bool            InpTPShiftEnable     = true;        // Layer terakhir terisi: TP semua posisi pindah ke proximal (Entry)
+const int             InpTPShiftMinLayers  = 3;           // Aturan pindah TP berlaku jika jumlah layer lebih dari X
+const bool            InpDeleteOutsideHours = true;       // Hapus pending di luar jam trading
+const bool            InpCloseOnDailyLoss  = false;       // Tutup semua posisi jika batas rugi harian kena
+const bool            InpNewsDeletePending = true;        // Hapus pending order saat jendela berita dimulai
+const string          InpNewsCurrency      = "USD";       // Mata uang berita
+const bool            InpNewsIncludeMedium = false;       // Ikutkan berita medium impact
+const int             InpNewsLookaheadHours = 24;         // Tampilkan berita X jam ke depan
+const int             InpNewsMaxRows       = 6;           // Baris maksimal daftar berita
+const int             InpPanelX            = 10;          // Posisi X panel (pixel)
+const int             InpPanelY            = 30;          // Posisi Y panel (pixel)
+const int             InpRunMaxRows        = 8;           // Baris maksimal Running Trades
+const bool            InpRestorePanel      = true;        // Pulihkan isian panel terakhir saat EA dimuat ulang
+const bool            InpDraw              = true;        // Gambar zona & garis di chart
+const int             InpShowZonesMax      = 30;          // Maksimal zona yang digambar (terdekat ke harga, 0 = semua)
+const bool            InpShowZonesChartTF  = false;       // Hanya gambar zona dari TF chart yang sedang dibuka
+const color           InpSupplyColor       = C'255,205,210'; // Warna zona DBD (Sell)
+const color           InpDemandColor       = C'200,235,225'; // Warna zona RBR (Buy)
+const color           InpSupplyWeakColor   = C'255,234,236'; // Warna zona Sell yang ditolak filter (lebih pudar)
+const color           InpDemandWeakColor   = C'228,246,240'; // Warna zona Buy yang ditolak filter (lebih pudar)
+const color           InpCeilingColor      = clrHotPink;  // Warna Ceiling
+const color           InpAreaSellColor     = clrCrimson;  // Warna Entry Sell
+const color           InpTPColor           = clrSlateBlue;// Warna TP
+const color           InpAreaBuyColor      = clrTeal;     // Warna Entry Buy
+const color           InpFloorColor        = clrLimeGreen;// Warna Floor
+const color           InpCLColor           = clrTomato;   // Warna Cut Loss
+const color           InpSLColor           = clrFireBrick;// Warna Stoploss
+const color           InpLayerColor        = clrDarkCyan; // Warna garis layer
 
 //+------------------------------------------------------------------+
 //| Konstanta                                                        |
