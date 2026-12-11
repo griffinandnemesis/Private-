@@ -1,4 +1,4 @@
-# PAC ZONE EA v3.0 (MetaTrader 5) + Panel Kontrol
+# PAC ZONE EA v3.10 (MetaTrader 5) + Panel Kontrol
 
 EA Supply & Demand untuk MT5 dengan strategi **PAC (Pivot And Control)** dari materi *Gold Scalping Intensive* Day 1–5. Dibuat untuk **XAUUSD**, dipasang di chart **M1**.
 
@@ -31,6 +31,23 @@ EA Supply & Demand untuk MT5 dengan strategi **PAC (Pivot And Control)** dari ma
 | Maksimal 3 pantulan; sesudahnya tidak entry, atau hanya 2 layer terakhir dengan lot kecil ("tiket nonton") | Pantulan di garis Entry dihitung. Pada batas: `TOUCH_SKIP` atau `TOUCH_LAST2` | `InpMaxTouches`, `InpTouchMode`, `InpLast2LotFactor` |
 | **Trending**: jika salah satu atap/lantai tidak ada, entry searah trend saja, TP 1:1 lebar area | Hanya satu sisi yang dipasang. Atap/lantai lawan dibuat **virtual** = 4× tinggi base, sehingga TP tengah = 1:1 lebar area (sesuai contoh Day 5) | `InpTrendSingleSide` |
 | Tidak trading 30 menit sebelum/sesudah berita high impact USD | Filter berita (bagian 4a) | `InpUseNewsFilter` |
+
+## 0a. Perubahan v3.10 (pivot ZigZag, mengikuti iScalp Pro)
+
+| Input | v3.00 | v3.10 | Arti |
+|---|---|---|---|
+| `InpPivotMode` | - | **ZigZag** | Pivot = titik ZigZag V/Λ yang menyentuh base tanpa menembus distal. `PIVOT_BARS` = cara lama |
+| `InpZZDepth` / `InpZZDeviation` / `InpZZBackstep` | - | **5 / 2 / 2** | Sama dengan setting ZigZag iScalp Pro |
+| `InpPickLastPivot` | - | **true** | Pilih zona yang disentuh pivot terakhir |
+| `InpRequirePivot` | false | **true** | Zona baru dipakai setelah terbukti menghasilkan pivot |
+| `InpLegMaxBars` | 3 | **6** | Leg-out boleh sampai 6 candle sebelum close keluar base |
+| `InpZoneLegWick` | - | **true** | Wick candle leg-out pertama ikut masuk zona |
+| `InpMinRange` | 3 | **20** | Range minimal 20 USD = area minimal 50 pips |
+| `InpTrendSingleSide` | true | **false** | Mode trend (satu sisi, atap/lantai virtual) dimatikan |
+| `InpMaxTouches` | 3 | **1** | Zona hanya dipakai pada sentuhan pertama |
+| `InpSLRiskMult` | - | 0 (off) | Isi 3 untuk SL gaya iScalp Pro: SL = Entry + 3 × (CL − Entry) |
+
+Kombinasi ini adalah setting **N7** di `backtest/HASIL_SIMULASI.md`: di simulasi Sep–Des 2026 hasilnya +98% (PF 1.31), sedangkan v3.00 default −234%. Hasil itu belum teruji di periode lain.
 
 **Default yang berubah dari v2.2:** layer 7 → **5**, pengali `1,1,1,2,2,3,3` → **`1`**, mode lot FIXED → **TAHAN 5000 pips**, deteksi kini multi-TF (`InpTF` diganti `InpTFList`).
 

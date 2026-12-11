@@ -12,12 +12,15 @@
 //|     maksimal 3x sentuhan, cari zona M1 -> M2 -> M3 -> M5,         |
 //|     mode trending (satu sisi, TP 1:1), TP opposing zone,          |
 //|     batas lebar area, lot "ketahanan 5000 pips".                  |
+//|  v3.10: pivot = titik ZigZag (5/2/2 seperti iScalp Pro) yang     |
+//|     menyentuh control, leg-out s/d 6 candle, wick leg-out masuk   |
+//|     zona, area >= 50 pips, zona hanya dipakai 1x sentuhan.        |
 //|  Panel: mode lot % RISK / PIPS / FIXED / TAHAN, layer, pengali    |
 //|  lot per layer, Floor/Ceiling auto atau manual, tombol manual     |
 //|  Buy / Sell Limit, Close All, Delete PO, Running Trades, berita.  |
 //+------------------------------------------------------------------+
 #property copyright   "SD Zone EA"
-#property version     "3.00"
+#property version     "3.10"
 #property description "Scalping PAC (Pivot And Control): zona RBR (Buy) dan DBD (Sell), Buy/Sell Limit berlapis,"
 #property description "TP di garis tengah / opposing zone, Cut Loss buffer 30% & Stoploss pengaman, panel kontrol."
 
@@ -59,6 +62,12 @@ enum ENUM_WIDE_MODE
    WIDE_HALF = 1  // Area terlalu lebar: ambil setengah area yang lebih dalam saja
   };
 
+enum ENUM_PIVOT_MODE
+  {
+   PIVOT_BARS   = 0, // Pivot = candle keluar-masuk zona (v3.00)
+   PIVOT_ZIGZAG = 1  // Pivot = titik ZigZag (V / A) yang menyentuh control
+  };
+
 enum ENUM_TOUCH_MODE
   {
    TOUCH_SKIP  = 0, // Sudah X kali sentuhan: tidak entry lagi
@@ -76,7 +85,7 @@ input bool            InpAutoTrade        = true;         // AUTO ON saat EA dip
 input group "=== PAC: Timeframe ==="
 input string          InpTFList           = "M1,M2,M3,M5"; // Urutan TF pencarian zona (dahulukan M1, naik s/d M5)
 input double          InpNearMaxPips      = 0;            // Area dianggap "dekat" jika jarak harga ke Entry <= X pips (0 = off)
-input bool            InpTrendSingleSide  = true;         // Trending: jika atap/lantai tidak ada, entry searah saja (TP 1:1)
+input bool            InpTrendSingleSide  = false;        // Trending: jika atap/lantai tidak ada, entry searah saja (TP 1:1)
 
 input group "=== PAC: Deteksi Control (Base RBR / DBD) ==="
 input int             InpLookback         = 1500;         // Jumlah bar yang dipindai per TF
@@ -90,13 +99,19 @@ input double          InpBaseBodyATR      = 0.5;          // Base: body maksimal
 input double          InpBaseMaxHeightATR = 0.0;          // Base: tinggi zona maksimal (x ATR, 0 = off)
 input double          InpLegBodyATR       = 0.8;          // Leg-out: body candle pertama minimal (x ATR)
 input double          InpLegBodyRatio     = 0.55;         // Leg-out: body/range candle pertama minimal (0-1)
-input int             InpLegMaxBars       = 3;            // Leg (rally/drop): jumlah candle maksimal
+input int             InpLegMaxBars       = 6;            // Leg (rally/drop): jumlah candle maksimal
+input bool            InpZoneLegWick      = true;         // Wick candle leg-out pertama ikut masuk zona
 input double          InpLegOutATR        = 1.0;          // Leg-out: close menjauh dari base minimal (x ATR)
 input double          InpLegInATR         = 1.0;          // Leg-in: gerakan menuju base minimal (x ATR)
 input bool            InpRequireBreakout  = true;         // Leg-out harus close di luar base
 input bool            InpAllowReaction    = false;        // Ikutkan zona reaction DBR / RBD (agresif)
 input bool            InpPreferPivot      = true;         // Banyak zona: utamakan yang sudah ada pivotnya
-input bool            InpRequirePivot     = false;        // Hanya zona yang sudah terbukti menghasilkan pivot
+input bool            InpRequirePivot     = true;         // Hanya zona yang sudah terbukti menghasilkan pivot
+input ENUM_PIVOT_MODE InpPivotMode        = PIVOT_ZIGZAG; // Cara menghitung pivot
+input int             InpZZDepth          = 5;            // ZigZag Depth
+input int             InpZZDeviation      = 2;            // ZigZag Deviation (points)
+input int             InpZZBackstep       = 2;            // ZigZag Backstep
+input bool            InpPickLastPivot    = true;         // Pilih zona yang disentuh pivot ZigZag terakhir
 input double          InpMergeGapATR      = 0.5;          // Zona berdekatan digabung jika celah <= X ATR (0 = off)
 input ENUM_ZONE_PICK  InpZonePick         = PICK_NEAREST; // Cara memilih zona
 input bool            InpUpdateBetterZone = true;         // Update atap/lantai ke zona terbaru (tanpa posisi), ganti pending
@@ -107,7 +122,7 @@ input double          InpWideLotFactor    = 0.5;          // Pengali lot jika ar
 input double          InpAreaMaxPips      = 200;          // Area terlalu lebar (pips, 0 = off)
 input double          InpAreaMaxDATRPct   = 20;           // Area terlalu lebar jika > X% ATR Daily (0 = off)
 input ENUM_WIDE_MODE  InpTooWideMode      = WIDE_SKIP;    // Tindakan jika area terlalu lebar
-input int             InpMaxTouches       = 3;            // Maksimal sentuhan (pantulan) area (0 = tanpa batas)
+input int             InpMaxTouches       = 1;            // Maksimal sentuhan (pantulan) area (0 = tanpa batas)
 input ENUM_TOUCH_MODE InpTouchMode        = TOUCH_SKIP;   // Tindakan jika sentuhan sudah maksimal
 input double          InpLast2LotFactor   = 0.5;          // Pengali lot untuk mode 2 layer terakhir
 input bool            InpReuseZone        = true;         // Setelah TP, pasang lagi di zona yang sama (re-entry)
@@ -121,7 +136,8 @@ input ENUM_CL_MODE    InpCLMode           = CL_CANDLE_CLOSE; // Cara kerja Cut L
 input ENUM_TP_MODE    InpTPMode           = TP_MIDDLE;    // Target TP
 input double          InpOppOffsetPips    = 2;            // TP opposing: jarak sebelum opposing zone (pips)
 input double          InpSLExtra          = 0.0;          // Tambahan jarak Stoploss (harga)
-input double          InpMinRange         = 3.0;          // Range minimal Ceiling-Floor (harga, untuk level auto)
+input double          InpSLRiskMult       = 0.0;          // >0: SL = Entry + X * (CL - Entry), menggantikan SL % (iScalp Pro: 3)
+input double          InpMinRange         = 20.0;         // Range minimal Ceiling-Floor (harga; 20 = area >= 50 pips)
 input double          InpMaxRange         = 0.0;          // Range maksimal (harga, 0 = tanpa batas)
 input double          InpMinTPDistance    = 1.0;          // Jarak minimal Entry ke TP (harga, untuk level auto)
 
@@ -224,6 +240,7 @@ struct SZone
    double          lo;       // low terendah base (wick ikut dihitung)
    bool            orig;     // true = original (RBR / DBD), false = reaction (DBR / RBD)
    int             piv;      // jumlah pivot yang sudah menyentuh control
+   datetime        pLast;    // waktu pivot terakhir yang menyentuh control (mode ZigZag)
   };
 
 CTrade   trade;
@@ -342,7 +359,7 @@ string SYM_MID()  { return U(0x00B7); }
 void ZoneReset(SZone &z)
   {
    z.valid = false; z.dir = 0; z.tf = PERIOD_M1; z.tStart = 0; z.tForm = 0; z.tAfter = 0;
-   z.hi = 0; z.lo = 0; z.orig = true; z.piv = 0;
+   z.hi = 0; z.lo = 0; z.orig = true; z.piv = 0; z.pLast = 0;
   }
 
 string TFName(const ENUM_TIMEFRAMES tf) { return StringSubstr(EnumToString(tf), 7); }
@@ -589,6 +606,100 @@ datetime ZoneMinTime()
   }
 
 //+------------------------------------------------------------------+
+//| ZigZag (algoritma Examples\ZigZag.mq5 bawaan MT5) pada r[0..last]  |
+//| Hasil: titik swing yang sudah final (titik terakhir yang masih    |
+//| bisa bergeser tidak diikutkan). kind: +1 = high (A), -1 = low (V) |
+//+------------------------------------------------------------------+
+int ZigZagPoints(const MqlRates &r[], const int last, int &vIdx[], double &vVal[], int &vKind[])
+  {
+   int depth = MathMax(1, InpZZDepth), back = MathMax(0, InpZZBackstep);
+   double dev = InpZZDeviation * _Point;
+   int cnt = last + 1;
+   ArrayResize(vIdx, 0); ArrayResize(vVal, 0); ArrayResize(vKind, 0);
+   if(cnt < depth + 2)
+      return 0;
+   double hmap[], lmap[];
+   ArrayResize(hmap, cnt); ArrayResize(lmap, cnt);
+   ArrayInitialize(hmap, 0.0); ArrayInitialize(lmap, 0.0);
+   double lastlow = 0, lasthigh = 0;
+   for(int sh = depth - 1; sh < cnt; sh++)
+     {
+      double val = r[sh].low;
+      for(int k = sh - depth + 1; k < sh; k++)
+         val = MathMin(val, r[k].low);
+      if(val == lastlow)
+         val = 0.0;
+      else
+        {
+         lastlow = val;
+         if(r[sh].low - val > dev)
+            val = 0.0;
+         else
+            for(int b = 1; b <= back && sh - b >= 0; b++)
+               if(lmap[sh - b] != 0 && lmap[sh - b] > val)
+                  lmap[sh - b] = 0.0;
+        }
+      lmap[sh] = (r[sh].low == val) ? val : 0.0;
+
+      val = r[sh].high;
+      for(int k = sh - depth + 1; k < sh; k++)
+         val = MathMax(val, r[k].high);
+      if(val == lasthigh)
+         val = 0.0;
+      else
+        {
+         lasthigh = val;
+         if(val - r[sh].high > dev)
+            val = 0.0;
+         else
+            for(int b = 1; b <= back && sh - b >= 0; b++)
+               if(hmap[sh - b] != 0 && hmap[sh - b] < val)
+                  hmap[sh - b] = 0.0;
+        }
+      hmap[sh] = (r[sh].high == val) ? val : 0.0;
+     }
+   //--- pemotongan akhir: high dan low bergantian
+   int m = 0, state = 0;
+   for(int sh = 0; sh < cnt; sh++)
+     {
+      double hm = hmap[sh], lm = lmap[sh];
+      if(state == 0)
+        {
+         if(hm != 0)
+           { ArrayResize(vIdx, m + 1); ArrayResize(vVal, m + 1); ArrayResize(vKind, m + 1);
+             vIdx[m] = sh; vVal[m] = r[sh].high; vKind[m] = +1; m++; state = -1; }
+         if(lm != 0)
+           { ArrayResize(vIdx, m + 1); ArrayResize(vVal, m + 1); ArrayResize(vKind, m + 1);
+             vIdx[m] = sh; vVal[m] = r[sh].low; vKind[m] = -1; m++; state = +1; }
+        }
+      else
+         if(state == +1)          // mencari puncak
+           {
+            if(lm != 0 && lm < vVal[m - 1] && hm == 0)
+              { vIdx[m - 1] = sh; vVal[m - 1] = lm; }
+            if(hm != 0 && lm == 0)
+              { ArrayResize(vIdx, m + 1); ArrayResize(vVal, m + 1); ArrayResize(vKind, m + 1);
+                vIdx[m] = sh; vVal[m] = hm; vKind[m] = +1; m++; state = -1; }
+           }
+         else                     // mencari lembah
+           {
+            if(hm != 0 && hm > vVal[m - 1] && lm == 0)
+              { vIdx[m - 1] = sh; vVal[m - 1] = hm; }
+            if(lm != 0 && hm == 0)
+              { ArrayResize(vIdx, m + 1); ArrayResize(vVal, m + 1); ArrayResize(vKind, m + 1);
+                vIdx[m] = sh; vVal[m] = lm; vKind[m] = -1; m++; state = +1; }
+           }
+     }
+   //--- titik terakhir masih bisa bergeser (repaint): tidak dipakai
+   if(m > 0)
+     {
+      m--;
+      ArrayResize(vIdx, m); ArrayResize(vVal, m); ArrayResize(vKind, m);
+     }
+   return m;
+  }
+
+//+------------------------------------------------------------------+
 //| Deteksi control PAC pada satu TF                                 |
 //|  base  = beberapa candle kecil / zig-zag (wick ikut dihitung)    |
 //|  leg   = rally / drop 1..InpLegMaxBars candle                    |
@@ -616,6 +727,10 @@ bool DetectTF(const int ti)
 
    int last = n - 2;                        // bar terakhir yang sudah close
    g_tfATR[ti] = atr[last];
+   int    zzI[];
+   double zzV[];
+   int    zzK[];
+   int    nzz = (InpPivotMode == PIVOT_ZIGZAG) ? ZigZagPoints(r, last, zzI, zzV, zzK) : 0;
    datetime tMin = ZoneMinTime();
    double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
@@ -672,6 +787,15 @@ bool DetectTF(const int ti)
       if(best < InpLegOutATR * a)
          continue;
 
+      //--- wick candle leg-out pertama ikut masuk zona (seperti iScalp Pro)
+      if(InpZoneLegWick)
+        {
+         if(dir > 0)
+            lo = MathMin(lo, r[e + 1].low);
+         else
+            hi = MathMax(hi, r[e + 1].high);
+        }
+
       //--- leg-in: dari mana harga datang
       int ls = MathMax(0, s - InpLegMaxBars);
       if(ls >= s)
@@ -721,6 +845,24 @@ bool DetectTF(const int ti)
       if(dir > 0 && lo >= bid)
          continue;
 
+      //--- mode ZigZag: pivot = titik swing (A untuk supply, V untuk demand) setelah leg-out
+      //    yang menyentuh base tanpa menembus distal
+      datetime pLast = 0;
+      if(InpPivotMode == PIVOT_ZIGZAG)
+        {
+         piv = 0;
+         for(int q = 0; q < nzz; q++)
+           {
+            if(zzI[q] <= legEnd || zzK[q] != -dir)
+               continue;
+            bool touch = (dir < 0) ? (zzV[q] >= lo && zzV[q] < hi) : (zzV[q] <= hi && zzV[q] > lo);
+            if(!touch)
+               continue;
+            piv++;
+            pLast = r[zzI[q]].time;
+           }
+        }
+
       SZone z;
       z.valid  = true;
       z.dir    = dir;
@@ -732,6 +874,7 @@ bool DetectTF(const int ti)
       z.lo     = lo;
       z.orig   = (inDir == dir);
       z.piv    = piv;
+      z.pLast  = pLast;
       int m = ArraySize(g_zones);
       ArrayResize(g_zones, m + 1, 64);
       g_zones[m] = z;
@@ -880,6 +1023,12 @@ bool PickSide(const int ti, const int dir, SZone &out)
          continue;
       if(best < 0)
         { best = k; continue; }
+      if(InpPivotMode == PIVOT_ZIGZAG && InpPickLastPivot && g_zones[k].pLast != g_zones[best].pLast)
+        {
+         if(g_zones[k].pLast > g_zones[best].pLast)
+            best = k;                     // pivot terakhir didahulukan
+         continue;
+        }
       if(InpZonePick == PICK_NEAREST)
         {
          if(ZoneDistance(g_zones[k]) < ZoneDistance(g_zones[best]))
@@ -1288,6 +1437,13 @@ void ComputeLevels()
       double frac = (g_layers == 1) ? 0.0 : (double)i / (g_layers - 1);
       g_sellPx[i] = NormPrice(g_ceiling - startD + spreadD * frac);
       g_buyPx[i]  = NormPrice(g_floor + startD - spreadD * frac);
+     }
+
+   //--- SL gaya iScalp Pro: X kali jarak Entry -> CL
+   if(InpSLRiskMult > 0)
+     {
+      g_slSell = NormPrice(g_sellPx[0] + InpSLRiskMult * (g_clSell - g_sellPx[0]));
+      g_slBuy  = NormPrice(g_buyPx[0] - InpSLRiskMult * (g_buyPx[0] - g_clBuy));
      }
 
    g_tpSell = g_tpBuy = g_tpMid;
