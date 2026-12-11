@@ -17,12 +17,14 @@
 //|     zona, area >= 50 pips, zona hanya dipakai 1x sentuhan.        |
 //|  v3.11: gambar semua zona terdeteksi (isi = layak, putus2 =    |
 //|     ditolak filter) untuk dibandingkan dengan iScalp Pro.        |
+//|  v3.12: panel menulis alasan tidak ada Ceiling/Floor; perbaikan |
+//|     teks "Label" kosong di panel.                                |
 //|  Panel: mode lot % RISK / PIPS / FIXED / TAHAN, layer, pengali    |
 //|  lot per layer, Floor/Ceiling auto atau manual, tombol manual     |
 //|  Buy / Sell Limit, Close All, Delete PO, Running Trades, berita.  |
 //+------------------------------------------------------------------+
 #property copyright   "SD Zone EA"
-#property version     "3.11"
+#property version     "3.12"
 #property description "Scalping PAC (Pivot And Control): zona RBR (Buy) dan DBD (Sell), Buy/Sell Limit berlapis,"
 #property description "TP di garis tengah / opposing zone, Cut Loss buffer 30% & Stoploss pengaman, panel kontrol."
 
@@ -139,7 +141,7 @@ input ENUM_TP_MODE    InpTPMode           = TP_MIDDLE;    // Target TP
 input double          InpOppOffsetPips    = 2;            // TP opposing: jarak sebelum opposing zone (pips)
 input double          InpSLExtra          = 0.0;          // Tambahan jarak Stoploss (harga)
 input double          InpSLRiskMult       = 0.0;          // >0: SL = Entry + X * (CL - Entry), menggantikan SL % (iScalp Pro: 3)
-input double          InpMinRange         = 20.0;         // Range minimal Ceiling-Floor (harga; 20 = area >= 50 pips)
+input double          InpMinRange         = 20.0;         // Range minimal Ceiling-Floor (HARGA, untuk XAUUSD; EURUSD mis. 0.0010)
 input double          InpMaxRange         = 0.0;          // Range maksimal (harga, 0 = tanpa batas)
 input double          InpMinTPDistance    = 1.0;          // Jarak minimal Entry ke TP (harga, untuk level auto)
 
@@ -305,6 +307,7 @@ double   g_sellPx[MAX_LAYERS], g_buyPx[MAX_LAYERS], g_sellLot[MAX_LAYERS], g_buy
 bool     g_lotsOk  = false;
 bool     g_lotWarn = false;
 string   g_status  = "";
+string   g_whyNone = "";               // alasan tidak ada pasangan Ceiling / Floor
 
 //--- order
 string   g_placedSig = "";
@@ -1086,6 +1089,35 @@ bool PickSide(const int ti, const int dir, SZone &out)
    return true;
   }
 
+//--- zona layak dipakai EA (lolos filter original / pivot / belum dipakai)
+bool ZoneEligible(const SZone &z)
+  {
+   return z.valid && (z.orig || InpAllowReaction) && (!InpRequirePivot || z.piv > 0) && !IsUsed(z.dir, z.tForm);
+  }
+
+//--- alasan singkat kenapa pasangan Ceiling / Floor ditolak
+string PairWhy(const double c, const double f)
+  {
+   if(c <= 0 && f <= 0)
+      return "tdk ada DBD & RBR";
+   if(c <= 0)
+      return "tdk ada DBD (Ceiling)";
+   if(f <= 0)
+      return "tdk ada RBR (Floor)";
+   if(c <= f)
+      return "Ceil < Floor";
+   double r = c - f;
+   if(InpMinRange > 0 && r < InpMinRange)
+      return "range " + P(r) + " < min " + DoubleToString(InpMinRange, _Digits);
+   if(InpMaxRange > 0 && r > InpMaxRange)
+      return "range " + P(r) + " > max";
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   if(bid >= c || ask <= f)
+      return "harga di luar area";
+   return "area terlalu lebar";
+  }
+
 //--- pilih pasangan atap (DBD) & lantai (RBR): M1 dulu, naik sampai TF terakhir
 void SelectPair()
   {
@@ -1093,6 +1125,7 @@ void SelectPair()
    ZoneReset(bs); ZoneReset(bd); ZoneReset(fs); ZoneReset(fd);
    int bestTi = -1, firstTi = -1, trend = 0;
    int nt = ArraySize(g_tfs);
+   string why = "";
 
    for(int ti = 0; ti < nt; ti++)
      {
@@ -1102,7 +1135,11 @@ void SelectPair()
       double c = g_ceilManual  ? g_ceilManualPx  : (hs ? s.hi : 0);
       double f = g_floorManual ? g_floorManualPx : (hd ? d.lo : 0);
       if(!PairOK(c, f))
+        {
+         if(why == "" || (c > 0 && f > 0))
+            why = TFName(g_tfs[ti]) + ": " + PairWhy(c, f);
          continue;
+        }
       if(firstTi < 0)
         { fs = s; fd = d; firstTi = ti; }
       if(IsNear(c, f))
@@ -1142,6 +1179,17 @@ void SelectPair()
          near   = IsNear(c, f);
         }
      }
+
+   int eS = 0, eB = 0;
+   for(int k = 0; k < ArraySize(g_zones); k++)
+      if(ZoneEligible(g_zones[k]))
+        {
+         if(g_zones[k].dir < 0)
+            eS++;
+         else
+            eB++;
+        }
+   g_whyNone = (bestTi < 0) ? StringFormat("S%d/B%d | ", eS, eB) + why : "";
 
    if(bestTi < 0)
      {
@@ -1407,10 +1455,10 @@ void ComputeLevels()
    if(!g_haveCeil || !g_haveFloor || g_ceiling <= g_floor)
      {
       if(!g_haveCeil)
-         g_status = g_ceilManual ? "Isi harga Ceiling" : "Menunggu zona DBD (Ceiling)";
+         g_status = g_ceilManual ? "Isi harga Ceiling" : (g_whyNone != "" ? g_whyNone : "Menunggu zona DBD (Ceiling)");
       else
          if(!g_haveFloor)
-            g_status = g_floorManual ? "Isi harga Floor" : "Menunggu zona RBR (Floor)";
+            g_status = g_floorManual ? "Isi harga Floor" : (g_whyNone != "" ? g_whyNone : "Menunggu zona RBR (Floor)");
          else
             g_status = "Ceiling harus di atas Floor";
       CalcLots();
@@ -2351,8 +2399,7 @@ void DrawAllZones(const datetime tRight)
          double td = dist[a]; dist[a] = dist[b]; dist[b] = td;
         }
       int k = idx[a];
-      bool ok = (g_zones[k].orig || InpAllowReaction) && (!InpRequirePivot || g_zones[k].piv > 0) &&
-                !IsUsed(g_zones[k].dir, g_zones[k].tForm);
+      bool ok = ZoneEligible(g_zones[k]);
       color  clr  = (g_zones[k].dir < 0) ? InpSupplyColor : InpDemandColor;
       string name = OBJ_PFX + "AZ" + IntegerToString(a);
       string info = ZoneKind(g_zones[k]) + " " + TFName(g_zones[k].tf) + " p" + IntegerToString(g_zones[k].piv);
@@ -2529,7 +2576,7 @@ void UILabel(const string id, const int x, const int y, const string text, const
    ObjectSetInteger(0, n, OBJPROP_XDISTANCE, S(x));
    ObjectSetInteger(0, n, OBJPROP_YDISTANCE, S(y));
    ObjectSetInteger(0, n, OBJPROP_ANCHOR, anchor);
-   ObjectSetString(0, n, OBJPROP_TEXT, text);
+   ObjectSetString(0, n, OBJPROP_TEXT, text == "" ? " " : text);   // teks kosong tampil "Label" di MT5
    ObjectSetString(0, n, OBJPROP_FONT, font);
    ObjectSetInteger(0, n, OBJPROP_FONTSIZE, FS(size));
    ObjectSetInteger(0, n, OBJPROP_COLOR, clr);
@@ -2581,8 +2628,9 @@ void SetText(const string id, const string text)
    string n = PNL_PFX + id;
    if(ObjectFind(0, n) < 0)
       return;
-   if(ObjectGetString(0, n, OBJPROP_TEXT) != text)
-      ObjectSetString(0, n, OBJPROP_TEXT, text);
+   string t = (text == "" && ObjectGetInteger(0, n, OBJPROP_TYPE) == OBJ_LABEL) ? " " : text;
+   if(ObjectGetString(0, n, OBJPROP_TEXT) != t)
+      ObjectSetString(0, n, OBJPROP_TEXT, t);
   }
 
 void SetColor(const string id, const color fg, const color bg = clrNONE)

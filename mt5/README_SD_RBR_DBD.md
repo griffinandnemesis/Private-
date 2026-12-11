@@ -32,6 +32,14 @@ EA Supply & Demand untuk MT5 dengan strategi **PAC (Pivot And Control)** dari ma
 | **Trending**: jika salah satu atap/lantai tidak ada, entry searah trend saja, TP 1:1 lebar area | Hanya satu sisi yang dipasang. Atap/lantai lawan dibuat **virtual** = 4× tinggi base, sehingga TP tengah = 1:1 lebar area (sesuai contoh Day 5) | `InpTrendSingleSide` |
 | Tidak trading 30 menit sebelum/sesudah berita high impact USD | Filter berita (bagian 4a) | `InpUseNewsFilter` |
 
+## 0. Perubahan v3.12 (alasan di panel)
+
+- Jika tidak ada pasangan Ceiling/Floor, baris status panel menulis alasannya, contoh `S0/B2 | M1: tdk ada DBD (Ceiling)`:
+  - `S0/B2` = jumlah zona Sell (DBD) / Buy (RBR) yang layak di semua TF;
+  - setelah `|` = alasan pada TF pertama yang dicek (tdk ada DBD/RBR, range < min, harga di luar area, area terlalu lebar).
+- Teks "Label" yang muncul di panel Running Trades / Events sudah diperbaiki.
+- `InpMinRange` dalam satuan HARGA dan default 20.0 untuk XAUUSD. Untuk EURUSD isi mis. 0.0010 atau 0, kalau tidak EA tidak akan pernah menemukan pasangan.
+
 ## 0. Perubahan v3.11 (tampilan semua zona)
 
 | Input | Default | Fungsi |
