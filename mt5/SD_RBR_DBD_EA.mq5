@@ -15,8 +15,8 @@
 //|  v3.10: pivot = titik ZigZag (5/2/2 seperti iScalp Pro) yang     |
 //|     menyentuh control, leg-out s/d 6 candle, wick leg-out masuk   |
 //|     zona, area >= 50 pips, zona hanya dipakai 1x sentuhan.        |
-//|  v3.11: gambar semua zona terdeteksi (isi = layak, putus2 =    |
-//|     ditolak filter) untuk dibandingkan dengan iScalp Pro.        |
+//|  v3.11: gambar semua zona terdeteksi (warna tegas = layak,      |
+//|     warna pudar = ditolak filter), untuk dibandingkan iScalp Pro. |
 //|  v3.12: panel menulis alasan tidak ada Ceiling/Floor; perbaikan |
 //|     teks "Label" kosong di panel.                                |
 //|  Panel: mode lot % RISK / PIPS / FIXED / TAHAN, layer, pengali    |
@@ -203,6 +203,8 @@ input int             InpShowZonesMax      = 30;          // Maksimal zona yang 
 input bool            InpShowZonesChartTF  = false;       // Hanya gambar zona dari TF chart yang sedang dibuka
 input color           InpSupplyColor       = C'255,205,210'; // Warna zona DBD (Sell)
 input color           InpDemandColor       = C'200,235,225'; // Warna zona RBR (Buy)
+input color           InpSupplyWeakColor   = C'255,234,236'; // Warna zona Sell yang ditolak filter (lebih pudar)
+input color           InpDemandWeakColor   = C'228,246,240'; // Warna zona Buy yang ditolak filter (lebih pudar)
 input color           InpCeilingColor      = clrHotPink;  // Warna Ceiling
 input color           InpAreaSellColor     = clrCrimson;  // Warna Entry Sell
 input color           InpTPColor           = clrSlateBlue;// Warna TP
@@ -2400,13 +2402,17 @@ void DrawAllZones(const datetime tRight)
         }
       int k = idx[a];
       bool ok = ZoneEligible(g_zones[k]);
-      color  clr  = (g_zones[k].dir < 0) ? InpSupplyColor : InpDemandColor;
+      bool   sup  = (g_zones[k].dir < 0);
+      color  clr  = ok ? (sup ? InpSupplyColor : InpDemandColor) : (sup ? InpSupplyWeakColor : InpDemandWeakColor);
       string name = OBJ_PFX + "AZ" + IntegerToString(a);
       string info = ZoneKind(g_zones[k]) + " " + TFName(g_zones[k].tf) + " p" + IntegerToString(g_zones[k].piv);
+      if(!ok)
+         info += (!g_zones[k].orig && !InpAllowReaction) ? " (reaction)" :
+                 ((InpRequirePivot && g_zones[k].piv <= 0) ? " (blm pivot)" : " (sdh dipakai)");
       ObjectCreate(0, name, OBJ_RECTANGLE, 0, g_zones[k].tStart, g_zones[k].hi, tRight, g_zones[k].lo);
-      ObjectSetInteger(0, name, OBJPROP_COLOR, ok ? clr : (g_zones[k].dir < 0 ? clrIndianRed : clrSeaGreen));
-      ObjectSetInteger(0, name, OBJPROP_FILL, ok);
-      ObjectSetInteger(0, name, OBJPROP_STYLE, ok ? STYLE_SOLID : STYLE_DOT);
+      ObjectSetInteger(0, name, OBJPROP_COLOR, clr);
+      ObjectSetInteger(0, name, OBJPROP_FILL, true);
+      ObjectSetInteger(0, name, OBJPROP_STYLE, STYLE_SOLID);
       ObjectSetInteger(0, name, OBJPROP_BACK, true);
       ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
@@ -2415,9 +2421,10 @@ void DrawAllZones(const datetime tRight)
       string tn = name + "_T";
       ObjectCreate(0, tn, OBJ_TEXT, 0, g_zones[k].tStart, g_zones[k].dir < 0 ? g_zones[k].hi : g_zones[k].lo);
       ObjectSetString(0, tn, OBJPROP_TEXT, info);
-      ObjectSetInteger(0, tn, OBJPROP_COLOR, g_zones[k].dir < 0 ? clrIndianRed : clrSeaGreen);
+      ObjectSetInteger(0, tn, OBJPROP_COLOR, ok ? (sup ? clrCrimson : clrSeaGreen) : clrDarkGray);
       ObjectSetInteger(0, tn, OBJPROP_FONTSIZE, 7);
-      ObjectSetString(0, tn, OBJPROP_FONT, "Arial");
+      ObjectSetString(0, tn, OBJPROP_FONT, ok ? "Arial Bold" : "Arial");
+      ObjectSetInteger(0, tn, OBJPROP_BACK, true);          // di belakang panel
       ObjectSetInteger(0, tn, OBJPROP_ANCHOR, g_zones[k].dir < 0 ? ANCHOR_LEFT_LOWER : ANCHOR_LEFT_UPPER);
       ObjectSetInteger(0, tn, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, tn, OBJPROP_HIDDEN, true);

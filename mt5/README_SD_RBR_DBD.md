@@ -44,7 +44,7 @@ EA Supply & Demand untuk MT5 dengan strategi **PAC (Pivot And Control)** dari ma
 
 | Input | Default | Fungsi |
 |---|---|---|
-| `InpShowAllZones` | true | Gambar SEMUA zona hidup yang terdeteksi. Kotak berisi warna = layak dipakai EA; kotak garis putus-putus = terdeteksi tapi ditolak filter (reaction DBR/RBD, atau belum ada pivot). Label: jenis, TF, jumlah pivot (mis. `RBD M1 p2`). |
+| `InpShowAllZones` | true | Gambar SEMUA zona hidup yang terdeteksi. Semua zona berupa area berwarna. Warna tegas + label tebal = layak dipakai EA; warna pudar + label abu-abu = ditolak filter, dengan alasannya: `(reaction)`, `(blm pivot)` atau `(sdh dipakai)`. Label: jenis, TF, jumlah pivot (mis. `RBD M1 p2 (reaction)`). Warna pudar diatur di `InpSupplyWeakColor` / `InpDemandWeakColor`. |
 | `InpShowZonesMax` | 30 | Jumlah zona terdekat ke harga yang digambar (0 = semua). |
 | `InpShowZonesChartTF` | false | true = hanya zona dari TF chart yang dibuka. |
 
