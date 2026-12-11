@@ -1,4 +1,4 @@
-# SD RBR/DBD EA v2.0 (MetaTrader 5) + Panel Kontrol
+# SD RBR/DBD EA v2.1 (MetaTrader 5) + Panel Kontrol
 
 EA Supply & Demand untuk MT5, dibuat untuk **XAUUSD M1**.
 
@@ -24,6 +24,12 @@ EA Supply & Demand untuk MT5, dibuat untuk **XAUUSD M1**.
 
 Contoh dari screenshot panel: Ceiling 3681.25 dan Floor 3667.91.
 Hasilnya Entry 3677.92 / 3671.25, TP 3674.58, Cut Loss 3682.25 / 3666.91, Stoploss 3685.72 / 3663.44. Semuanya sama dengan screenshot.
+
+### Jarak antar layer
+- Layer dibagi **rata** dari garis Entry sampai Ceiling (Sell) atau Floor (Buy). Contoh: 10 layer di area selebar 3.34 menghasilkan jarak 3.34 ÷ 9 ≈ 0.371 antar order.
+- Jika hanya **1 layer**, order diletakkan **tepat di garis Entry Sell / Entry Buy**.
+- `InpLayerCoverPct` mengatur sebaran. Pada nilai 100, layer terakhir tepat di Ceiling/Floor. Pada nilai 80, layer terakhir di 80% kedalaman area.
+- Jarak antar layer ditampilkan di baris status panel.
 
 ### Cut Loss vs Stoploss (`InpCLMode`)
 - **Stoploss** dikirim ke broker sebagai SL setiap order. Ini pengaman terakhir.
@@ -52,6 +58,10 @@ Mult/Layer : [1,1,1,2,2,3,3]   Total: 1.30 lot
 [ DELETE PO BUY [7]     ][ DELETE PO SELL [7]   ]
 [✓] Unlock Lines
 ● RUNNING TRADES                                [-]
+● EVENTS HIGH IMPACT          Zona Waktu: WIB   [-]
+  Filter berita ON: 30 mnt sebelum / 30 mnt sesudah
+  Jum 20:30  USD  Nonfarm Payrolls
+  Jum 20:30  USD  Unemployment Rate
 ```
 
 | Bagian | Fungsi |
@@ -73,6 +83,7 @@ Mult/Layer : [1,1,1,2,2,3,3]   Total: 1.30 lot
 | **DELETE PO BUY / SELL [n]** | Menghapus pending order Buy saja atau Sell saja |
 | **Unlock Lines** | Garis Ceiling dan Floor di chart bisa digeser dengan mouse. Hasil geseran langsung menjadi harga manual. |
 | **Running Trades** | Daftar posisi berjalan (arah, lot, harga open, profit/loss) dan totalnya |
+| **Events High Impact** | Daftar berita high impact USD dalam waktu WIB, dengan status filter berita (lihat bagian 4a) |
 
 Isian panel disimpan ke file dan dipulihkan saat ganti timeframe atau saat MT5 dibuka ulang. Ada dua cara memakai nilai dari tab Inputs: ubah salah satu parameter input, atau set `InpRestorePanel = false`.
 
@@ -100,6 +111,25 @@ Lot dibulatkan ke step lot broker dan dibatasi oleh `InpMaxLot`. Jika hasil hitu
    - Jika levelnya auto, zona ditandai terpakai dan EA mencari zona baru.
    - Jika levelnya manual, ganti harga Floor/Ceiling atau tekan tombol BUY/SELL LIMIT untuk memasang lagi.
 
+## 4a. Filter berita
+
+- Data diambil dari **kalender ekonomi bawaan MT5** dan dimuat ulang setiap 5 menit. Waktu ditampilkan dalam **WIB** (`InpNewsTZHours = 7`, `InpNewsTZLabel = "WIB"`).
+- Warna baris berita:
+  - **Merah**: sedang dalam jendela berita.
+  - **Oranye**: berita kurang dari 2 jam lagi.
+  - **Putih**: berita masih lebih dari 2 jam lagi.
+- AUTO berhenti dari **30 menit sebelum** sampai **30 menit sesudah** berita (`InpNewsBeforeMin`, `InpNewsAfterMin`). Selama jendela itu:
+  - Pending order EA dihapus saat jendela dimulai (`InpNewsDeletePending`).
+  - Tidak ada order baru dari AUTO.
+  - Posisi yang sudah berjalan tetap dengan TP/SL-nya.
+  - Setelah jendela selesai, AUTO memasang lagi layer yang belum terisi.
+- Tombol manual BUY/SELL LIMIT tetap bisa dipakai saat berita.
+- Pilihan lain:
+  - `InpNewsIncludeMedium`: ikutkan berita medium impact.
+  - `InpNewsCurrency`: ganti mata uang berita.
+  - `InpUseNewsFilter = false`: matikan filter berita.
+- **Kalender tidak tersedia di Strategy Tester.** Saat backtest, filter berita tidak aktif dan panel menampilkan keterangan itu.
+
 ## 5. Cara memasang
 
 1. Di MT5 buka **File → Open Data Folder → MQL5 → Experts**, lalu salin `SD_RBR_DBD_EA.mq5` ke folder itu.
@@ -112,5 +142,7 @@ Lot dibulatkan ke step lot broker dan dibatasi oleh `InpMaxLot`. Jika hasil hitu
 
 - Daftar zona terpakai disimpan di memori. Setelah EA dimuat ulang, layer yang pernah terisi lalu tertutup bisa dipasang lagi jika levelnya masih sama.
 - Deteksi memakai candle leg tunggal. Leg yang terdiri dari beberapa candle kecil tidak terdeteksi sebagai leg.
-- Filter spread, jam, dan rugi harian hanya berlaku untuk AUTO. Tombol manual selalu dijalankan.
+- Filter spread, jam, berita, dan rugi harian hanya berlaku untuk AUTO. Tombol manual selalu dijalankan.
+- Jika pending sisi yang sedang punya posisi terhapus karena berita, layer itu tidak dipasang lagi sampai posisinya selesai.
+- Setelah tombol DELETE PO ditekan, AUTO tidak memasang ulang sisi itu sampai level berubah atau tombol BUY/SELL LIMIT ditekan.
 - Uji dulu di **Strategy Tester** (mode *Every tick based on real ticks*, aktifkan *Visual mode* untuk melihat panel), lalu di akun demo.

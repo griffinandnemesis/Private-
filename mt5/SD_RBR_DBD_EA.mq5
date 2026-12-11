@@ -9,10 +9,11 @@
 //|   - Stoploss (SL broker) = X% (default 33.5%) di luar C / F       |
 //|  Panel: mode lot % RISK / PIPS / FIXED, jumlah layer, pengali     |
 //|  lot per layer, Floor/Ceiling auto atau manual, tombol manual     |
-//|  Buy Limit / Sell Limit, Close All, Delete PO, Running Trades.    |
+//|  Buy Limit / Sell Limit, Close All, Delete PO, Running Trades,    |
+//|  daftar berita high impact (WIB) + filter berita untuk AUTO.      |
 //+------------------------------------------------------------------+
 #property copyright   "SD Zone EA"
-#property version     "2.00"
+#property version     "2.10"
 #property description "Deteksi zona RBR (Buy) dan DBD (Sell), Buy/Sell Limit berlapis otomatis atau manual,"
 #property description "TP di garis tengah, Cut Loss & Stoploss, dengan panel kontrol di chart."
 
@@ -105,6 +106,18 @@ input int             InpEndHour           = 22;          // Jam selesai (0-23)
 input bool            InpDeleteOutsideHours = true;       // Hapus pending di luar jam trading
 input double          InpMaxDailyLossPct   = 0.0;         // Batas rugi harian (% equity, 0 = off)
 input bool            InpCloseOnDailyLoss  = false;       // Tutup semua posisi jika batas rugi harian kena
+
+input group "=== Filter Berita (AUTO) ==="
+input bool            InpUseNewsFilter     = true;        // AUTO berhenti di sekitar berita
+input int             InpNewsBeforeMin     = 30;          // Berhenti X menit sebelum berita
+input int             InpNewsAfterMin      = 30;          // Berhenti X menit sesudah berita
+input bool            InpNewsDeletePending = true;        // Hapus pending order saat jendela berita dimulai
+input string          InpNewsCurrency      = "USD";       // Mata uang berita
+input bool            InpNewsIncludeMedium = false;       // Ikutkan berita medium impact
+input int             InpNewsLookaheadHours = 24;         // Tampilkan berita X jam ke depan
+input int             InpNewsMaxRows       = 6;           // Baris maksimal daftar berita
+input int             InpNewsTZHours       = 7;           // Zona waktu tampilan (jam dari GMT, WIB = 7)
+input string          InpNewsTZLabel       = "WIB";       // Nama zona waktu
 
 input group "=== Panel ==="
 input bool            InpShowPanel         = true;        // Tampilkan panel
@@ -213,6 +226,25 @@ double   g_sc = 1.0;
 int      g_runY = 0;
 string   g_drawSig = "";
 string   g_txtFloor = "~", g_txtCeil = "~";
+int      g_lastNewsY = -1;
+bool     g_minNews = false;
+bool     g_sellDone = false, g_buyDone = false;   // sisi sudah selesai untuk setup ini
+
+//--- berita
+struct SNews
+  {
+   datetime t;       // waktu server
+   string   name;
+   bool     high;
+  };
+SNews    g_news[];
+bool     g_calOK = false;
+string   g_calMsg = "Memuat kalender...";
+datetime g_newsLoaded = 0;
+long     g_srvOffset = 0;
+bool     g_newsBlocked = false;
+datetime g_newsEnd = 0;
+datetime g_newsPurgedFor = 0;
 bool     g_detOK = false;      // deteksi zona pertama sudah berhasil
 
 //+------------------------------------------------------------------+
@@ -296,9 +328,15 @@ void ResetPlaced()
 void MarkSideDone(const int side)
   {
    if(side < 0)
+     {
       ArrayInitialize(g_sellPlaced, true);
+      g_sellDone = true;
+     }
    else
+     {
       ArrayInitialize(g_buyPlaced, true);
+      g_buyDone = true;
+     }
   }
 
 //--- pengali lot per layer, contoh "1,1,1,2,2,3,3"
@@ -872,6 +910,8 @@ int PlaceSide(const int side, const bool manual)
          return 0;
       if(side > 0 && !InpTradeBuy)
          return 0;
+      if((side < 0 && g_sellDone) || (side > 0 && g_buyDone))
+         return 0;
       if(TimeCurrent() < g_nextTry)
          return 0;
      }
@@ -951,9 +991,9 @@ void ManualPlace(const int side)
      }
    DeletePendings(side);
    if(side < 0)
-      ArrayInitialize(g_sellPlaced, false);
+     { ArrayInitialize(g_sellPlaced, false); g_sellDone = false; }
    else
-      ArrayInitialize(g_buyPlaced, false);
+     { ArrayInitialize(g_buyPlaced, false);  g_buyDone = false; }
    int n = PlaceSide(side, true);
    PrintFormat("Manual %s: %d dari %d layer terpasang", (side < 0 ? "SELL LIMIT" : "BUY LIMIT"), n, g_layers);
    if(n < g_layers)
@@ -1053,6 +1093,7 @@ void AutoEngine(const int posS, const int posB, const bool filtersOk)
          return;               // level dikunci selama ada posisi
       DeletePendings(0);
       ResetPlaced();
+      g_sellDone = g_buyDone = false;
       g_placedSig = sig;
       PrintFormat("Setup: Ceiling %s | Entry Sell %s | TP %s | Entry Buy %s | Floor %s | CL %s / %s | SL %s / %s",
                   P(g_ceiling), P(g_areaSell), P(g_tp), P(g_areaBuy), P(g_floor),
@@ -1085,6 +1126,8 @@ bool FiltersOK(string &why)
   {
    if(g_dailyBlocked)
      { why = "Batas rugi harian tercapai"; return false; }
+   if(g_newsBlocked)
+     { why = "NEWS: AUTO berhenti s/d " + FmtHM(g_newsEnd) + " " + InpNewsTZLabel; return false; }
    if(!InTradingHours())
      { why = "Di luar jam trading"; return false; }
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) || !MQLInfoInteger(MQL_TRADE_ALLOWED))
@@ -1120,6 +1163,116 @@ void DailyCheck()
   }
 
 //+------------------------------------------------------------------+
+//| Berita (kalender ekonomi MQL5)                                   |
+//+------------------------------------------------------------------+
+void CalcServerOffset()
+  {
+   long off = (long)TimeTradeServer() - (long)TimeGMT();
+   g_srvOffset = (long)MathRound(off / 900.0) * 900;
+  }
+
+datetime ToLocalTZ(const datetime tServer)
+  {
+   return (datetime)((long)tServer - g_srvOffset + (long)InpNewsTZHours * 3600);
+  }
+
+string FmtHM(const datetime tServer)
+  {
+   MqlDateTime dt;
+   TimeToStruct(ToLocalTZ(tServer), dt);
+   return StringFormat("%02d:%02d", dt.hour, dt.min);
+  }
+
+string FmtDayHM(const datetime tServer)
+  {
+   MqlDateTime dt;
+   TimeToStruct(ToLocalTZ(tServer), dt);
+   string days[] = {"Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"};
+   return StringFormat("%s %02d:%02d", days[dt.day_of_week], dt.hour, dt.min);
+  }
+
+void LoadNews()
+  {
+   g_newsLoaded = TimeTradeServer();
+   ArrayResize(g_news, 0);
+   if(MQLInfoInteger(MQL_TESTER))
+     {
+      g_calOK  = false;
+      g_calMsg = "Kalender berita tidak tersedia di Strategy Tester";
+      return;
+     }
+   CalcServerOffset();
+   datetime now  = TimeTradeServer();
+   datetime from = now - (InpNewsAfterMin + 60) * 60;
+   datetime to   = now + InpNewsLookaheadHours * 3600;
+
+   MqlCalendarValue vals[];
+   ResetLastError();
+   int n   = CalendarValueHistory(vals, from, to, NULL, InpNewsCurrency);
+   int err = GetLastError();
+   if(n <= 0 && err != 0 && err != 5402)   // 5402 = tidak ada data
+     {
+      g_calOK  = false;
+      g_calMsg = "Gagal memuat kalender (error " + IntegerToString(err) + ")";
+      return;
+     }
+   g_calOK  = true;
+   g_calMsg = "";
+
+   int k = 0;
+   for(int i = 0; i < n; i++)
+     {
+      MqlCalendarEvent ev;
+      if(!CalendarEventById(vals[i].event_id, ev))
+         continue;
+      bool high = (ev.importance == CALENDAR_IMPORTANCE_HIGH);
+      bool med  = (ev.importance == CALENDAR_IMPORTANCE_MODERATE);
+      if(!high && !(InpNewsIncludeMedium && med))
+         continue;
+      ArrayResize(g_news, k + 1);
+      g_news[k].t    = vals[i].time;
+      g_news[k].name = ev.name;
+      g_news[k].high = high;
+      k++;
+     }
+   //--- urutkan berdasarkan waktu
+   for(int i = 1; i < k; i++)
+      for(int j = i; j > 0 && g_news[j].t < g_news[j - 1].t; j--)
+        {
+         datetime tt = g_news[j].t;
+         string   nn = g_news[j].name;
+         bool     hh = g_news[j].high;
+         g_news[j].t    = g_news[j - 1].t;
+         g_news[j].name = g_news[j - 1].name;
+         g_news[j].high = g_news[j - 1].high;
+         g_news[j - 1].t    = tt;
+         g_news[j - 1].name = nn;
+         g_news[j - 1].high = hh;
+        }
+  }
+
+//--- apakah sekarang di dalam jendela berita (X mnt sebelum s/d X mnt sesudah)
+void UpdateNewsBlock()
+  {
+   g_newsBlocked = false;
+   g_newsEnd     = 0;
+   if(!InpUseNewsFilter || !g_calOK)
+      return;
+   datetime now = TimeTradeServer();
+   for(int i = 0; i < ArraySize(g_news); i++)
+     {
+      datetime st = g_news[i].t - InpNewsBeforeMin * 60;
+      datetime en = g_news[i].t + InpNewsAfterMin * 60;
+      if(now >= st && now <= en)
+        {
+         g_newsBlocked = true;
+         if(en > g_newsEnd)
+            g_newsEnd = en;
+        }
+     }
+  }
+
+//+------------------------------------------------------------------+
 //| Simpan / muat isian panel                                        |
 //+------------------------------------------------------------------+
 string StateFile() { return "SDZ_" + _Symbol + "_" + IntegerToString(InpMagic) + ".txt"; }
@@ -1150,6 +1303,9 @@ void SaveState()
    FileWriteString(h, "minmain="   + (g_minMain ? "1" : "0") + "\n");
    FileWriteString(h, "minrun="    + (g_minRun ? "1" : "0") + "\n");
    FileWriteString(h, "showset="   + (g_showSet ? "1" : "0") + "\n");
+   FileWriteString(h, "minnews="   + (g_minNews ? "1" : "0") + "\n");
+   FileWriteString(h, "selldone="  + (g_sellDone ? "1" : "0") + "\n");
+   FileWriteString(h, "buydone="   + (g_buyDone ? "1" : "0") + "\n");
    FileWriteString(h, "clsell="    + DoubleToString(g_placedClSell, _Digits) + "\n");
    FileWriteString(h, "clbuy="     + DoubleToString(g_placedClBuy, _Digits) + "\n");
    FileWriteString(h, "sig="       + g_placedSig + "\n");
@@ -1191,6 +1347,9 @@ void LoadState()
       else if(k == "minmain")  g_minMain = (v == "1");
       else if(k == "minrun")   g_minRun = (v == "1");
       else if(k == "showset")  g_showSet = (v == "1");
+      else if(k == "minnews")  g_minNews = (v == "1");
+      else if(k == "selldone") g_sellDone = (v == "1");
+      else if(k == "buydone")  g_buyDone = (v == "1");
       else if(k == "clsell")   g_placedClSell = d;
       else if(k == "clbuy")    g_placedClBuy = d;
       else if(k == "sig")      g_placedSig = v;
@@ -1647,6 +1806,21 @@ void BuildPanel()
         }
      }
 
+   //--- Events High Impact (posisi Y diatur oleh LayoutNews)
+   UIRect("NHDR", x, 0, W, 28, C_HDR, C_LINE);
+   UILabel("NTIT", x + 10, 0, SYM_DOT() + "  EVENTS HIGH IMPACT", C_TXT, 9);
+   UILabel("NTZ", x + W - 56, 0, "Zona Waktu: " + InpNewsTZLabel, C'90,140,220', 8, "Arial Bold", ANCHOR_RIGHT_UPPER);
+   UIButton("NMIN", x + W - 48, 0, 40, 20, g_minNews ? "+" : "-", C_HDR, clrWhite, 12);
+   if(!g_minNews)
+     {
+      int nrows = (int)MathMax(1, MathMin(20, InpNewsMaxRows));
+      UIRect("NBODY", x, 0, W, 40, C_BG, C_BG);
+      UILabel("NST", x + 12, 0, "", C_DIM, 8);
+      for(int i = 0; i < nrows; i++)
+         UILabel("NL" + IntegerToString(i), x + 12, 0, "", C_TXT, 8, "Arial");
+     }
+   g_lastNewsY = -1;
+
    //--- Help
    if(g_showHelp)
      {
@@ -1666,6 +1840,8 @@ void BuildPanel()
          "DELETE PO : hapus pending order (semua / Buy / Sell)",
          "Unlock Lines : garis Ceiling/Floor bisa digeser di chart",
          "SET : atur Entry %, TP %, CL %, SL %",
+         "EVENTS : berita high impact (waktu " + InpNewsTZLabel + "), AUTO berhenti",
+         "         " + IntegerToString(InpNewsBeforeMin) + " mnt sebelum s/d " + IntegerToString(InpNewsAfterMin) + " mnt sesudah berita",
          "Tombol - : minimize panel"
         };
       int hx = x + W + 6, n = ArraySize(h);
@@ -1676,6 +1852,7 @@ void BuildPanel()
 
    g_txtFloor = g_txtCeil = "~";
    UpdatePanel("", true);
+   UpdateNews();
    UpdateTimer();
    ChartRedraw();
   }
@@ -1700,10 +1877,93 @@ void UpdateTimer()
    SetText("TMR", t);
   }
 
+void LayoutNews(const int ny)
+  {
+   SetY("NHDR", ny);
+   SetY("NTIT", ny + 7);
+   SetY("NTZ", ny + 8);
+   SetY("NMIN", ny + 4);
+   SetY("NBODY", ny + 28);
+   SetY("NST", ny + 34);
+   for(int i = 0; i < 20; i++)
+      SetY("NL" + IntegerToString(i), ny + 54 + i * 18);
+  }
+
+void PlaceNewsBelow(const int yEnd)
+  {
+   int ny = yEnd + 6;
+   if(ny != g_lastNewsY)
+     {
+      LayoutNews(ny);
+      g_lastNewsY = ny;
+     }
+  }
+
+void UpdateNews()
+  {
+   if(!InpShowPanel || g_minNews)
+      return;
+   int maxRows = (int)MathMax(1, MathMin(20, InpNewsMaxRows));
+
+   string st;
+   color  sc;
+   if(!g_calOK)
+     { st = g_calMsg; sc = C_DIM; }
+   else
+      if(!InpUseNewsFilter)
+        { st = "Filter berita: OFF"; sc = C_DIM; }
+      else
+         if(g_newsBlocked)
+           { st = "AUTO BERHENTI karena berita s/d " + FmtHM(g_newsEnd) + " " + InpNewsTZLabel; sc = C_RED; }
+         else
+           {
+            st = StringFormat("Filter berita ON: %d mnt sebelum / %d mnt sesudah", InpNewsBeforeMin, InpNewsAfterMin);
+            sc = C_GREEN;
+           }
+   SetText("NST", st);
+   SetColor("NST", sc);
+
+   datetime now = TimeTradeServer();
+   int shown = 0;
+   for(int i = 0; i < ArraySize(g_news) && shown < maxRows; i++)
+     {
+      datetime en = g_news[i].t + InpNewsAfterMin * 60;
+      if(en < now)
+         continue;
+      string nm = g_news[i].name;
+      if(StringLen(nm) > 36)
+         nm = StringSubstr(nm, 0, 35) + ".";
+      color c = g_news[i].high ? C_TXT : C'200,180,110';
+      if(now >= g_news[i].t - InpNewsBeforeMin * 60)
+         c = C_RED;                                   // sedang dalam jendela berita
+      else
+         if(g_news[i].t - now <= 7200)
+            c = clrOrange;                            // kurang dari 2 jam lagi
+      string id = IntegerToString(shown);
+      SetText("NL" + id, FmtDayHM(g_news[i].t) + "  " + InpNewsCurrency + "  " + nm);
+      SetColor("NL" + id, c);
+      shown++;
+     }
+   if(shown == 0 && g_calOK)
+     {
+      SetText("NL0", "Tidak ada berita dalam " + IntegerToString(InpNewsLookaheadHours) + " jam ke depan");
+      SetColor("NL0", C_DIM);
+      shown = 1;
+     }
+   for(int i = shown; i < maxRows; i++)
+      SetText("NL" + IntegerToString(i), "");
+   SetH("NBODY", 26 + shown * 18 + 6);
+  }
+
 void UpdateRunning()
   {
-   if(!InpShowPanel || g_minRun)
+   if(!InpShowPanel)
       return;
+   if(g_minRun)
+     {
+      PlaceNewsBelow(g_runY + 28);
+      return;
+     }
    int x = InpPanelX, W = PW;
    int maxRows = (int)MathMax(1, MathMin(30, InpRunMaxRows));
    int cnt = 0, shown = 0;
@@ -1753,6 +2013,7 @@ void UpdateRunning()
       lines = shown + 1;
      }
    SetH("RBODY", lines * 20 + 16);
+   PlaceNewsBelow(g_runY + 28 + lines * 20 + 16);
   }
 
 void UpdatePanel(const string why, const bool edits = false)
@@ -1844,8 +2105,11 @@ void UpdatePanel(const string why, const bool edits = false)
          st = "AUTO OFF | " + st;
       SetText("STAT", st);
       double spread = SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID);
-      SetText("STAT2", "Range " + (g_lvBasic ? P(g_range) : "-") + "  |  Spread " + P(spread) +
-              "  |  CL mode: " + (InpCLMode == CL_CANDLE_CLOSE ? "candle close" : (InpCLMode == CL_TOUCH ? "sentuh" : "SL broker")));
+      double gap = (g_lvBasic && g_layers > 1) ? g_range * g_entryPct / 100.0 * InpLayerCoverPct / 100.0 / (g_layers - 1) : 0;
+      SetText("STAT2", "Range " + (g_lvBasic ? P(g_range) : "-") +
+              " | Jarak layer " + (gap > 0 ? P(gap) : "-") +
+              " | Spread " + P(spread) +
+              " | CL: " + (InpCLMode == CL_CANDLE_CLOSE ? "candle close" : (InpCLMode == CL_TOUCH ? "sentuh" : "SL broker")));
      }
    UpdateRunning();
   }
@@ -1924,6 +2188,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
         }
       else if(n == "MIN")    { g_minMain  = !g_minMain;  rebuild = true; }
       else if(n == "RMIN")   { g_minRun   = !g_minRun;   rebuild = true; }
+      else if(n == "NMIN")   { g_minNews  = !g_minNews;  rebuild = true; }
       else if(n == "HELP")   { g_showHelp = !g_showHelp; rebuild = true; }
       else if(n == "GEAR")   { g_showSet  = !g_showSet;  rebuild = true; }
       else if(n == "T_RISK") g_lotMode = LOT_RISK;
@@ -2040,6 +2305,7 @@ int OnInit()
    g_placedSig = "";
    g_placedClSell = g_placedClBuy = 0;
    ResetPlaced();
+   g_sellDone = g_buyDone = false;
 
    //--- pulihkan isian panel (kecuali saat parameter input diubah)
    if(InpRestorePanel && UninitializeReason() != REASON_PARAMETERS)
@@ -2073,6 +2339,8 @@ int OnInit()
    if(g_sc <= 0)
       g_sc = 1.0;
 
+   LoadNews();
+   UpdateNewsBlock();
    ComputeLevels();
    BuildPanel();
    EventSetTimer(1);
@@ -2092,10 +2360,14 @@ void OnDeinit(const int reason)
 
 void OnTimer()
   {
+   if(TimeTradeServer() - g_newsLoaded >= 300)   // muat ulang kalender tiap 5 menit
+      LoadNews();
+   UpdateNewsBlock();
    if(!InpShowPanel)
       return;
    UpdateTimer();
    UpdateRunning();
+   UpdateNews();
    ChartRedraw();
   }
 
@@ -2119,8 +2391,18 @@ void OnTick()
       UpdateAutoZones();
    ComputeLevels();
 
+   UpdateNewsBlock();
    string why = "";
    bool ok = FiltersOK(why);
+
+   //--- jendela berita dimulai: hapus pending (sekali per jendela), dipasang lagi setelah berita
+   if(g_autoOn && g_newsBlocked && InpNewsDeletePending && g_newsEnd != g_newsPurgedFor)
+     {
+      DeletePendings(0);
+      ResetPlaced();
+      g_newsPurgedFor = g_newsEnd;
+      Print("Jendela berita: pending order dihapus, AUTO berhenti s/d ", FmtHM(g_newsEnd), " ", InpNewsTZLabel);
+     }
 
    if(g_autoOn && !exposure && InpUseTimeFilter && InpDeleteOutsideHours && !InTradingHours())
      {
