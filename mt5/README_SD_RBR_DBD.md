@@ -32,6 +32,16 @@ EA Supply & Demand untuk MT5 dengan strategi **PAC (Pivot And Control)** dari ma
 | **Trending**: jika salah satu atap/lantai tidak ada, entry searah trend saja, TP 1:1 lebar area | Hanya satu sisi yang dipasang. Atap/lantai lawan dibuat **virtual** = 4× tinggi base, sehingga TP tengah = 1:1 lebar area (sesuai contoh Day 5) | `InpTrendSingleSide` |
 | Tidak trading 30 menit sebelum/sesudah berita high impact USD | Filter berita (bagian 4a) | `InpUseNewsFilter` |
 
+## 0. Perubahan v3.11 (tampilan semua zona)
+
+| Input | Default | Fungsi |
+|---|---|---|
+| `InpShowAllZones` | true | Gambar SEMUA zona hidup yang terdeteksi. Kotak berisi warna = layak dipakai EA; kotak garis putus-putus = terdeteksi tapi ditolak filter (reaction DBR/RBD, atau belum ada pivot). Label: jenis, TF, jumlah pivot (mis. `RBD M1 p2`). |
+| `InpShowZonesMax` | 30 | Jumlah zona terdekat ke harga yang digambar (0 = semua). |
+| `InpShowZonesChartTF` | false | true = hanya zona dari TF chart yang dibuka. |
+
+Logika trading tidak berubah dari v3.10. Jika panel menulis "Menunggu zona DBD (Ceiling)", artinya tidak ada zona DBD original berpivot di atas harga, jadi EA tidak memasang order (pasangan Ceiling + Floor wajib ada karena mode trending off).
+
 ## 0a. Perubahan v3.10 (pivot ZigZag, mengikuti iScalp Pro)
 
 | Input | v3.00 | v3.10 | Arti |

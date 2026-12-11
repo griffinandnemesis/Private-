@@ -15,12 +15,14 @@
 //|  v3.10: pivot = titik ZigZag (5/2/2 seperti iScalp Pro) yang     |
 //|     menyentuh control, leg-out s/d 6 candle, wick leg-out masuk   |
 //|     zona, area >= 50 pips, zona hanya dipakai 1x sentuhan.        |
+//|  v3.11: gambar semua zona terdeteksi (isi = layak, putus2 =    |
+//|     ditolak filter) untuk dibandingkan dengan iScalp Pro.        |
 //|  Panel: mode lot % RISK / PIPS / FIXED / TAHAN, layer, pengali    |
 //|  lot per layer, Floor/Ceiling auto atau manual, tombol manual     |
 //|  Buy / Sell Limit, Close All, Delete PO, Running Trades, berita.  |
 //+------------------------------------------------------------------+
 #property copyright   "SD Zone EA"
-#property version     "3.10"
+#property version     "3.11"
 #property description "Scalping PAC (Pivot And Control): zona RBR (Buy) dan DBD (Sell), Buy/Sell Limit berlapis,"
 #property description "TP di garis tengah / opposing zone, Cut Loss buffer 30% & Stoploss pengaman, panel kontrol."
 
@@ -194,6 +196,9 @@ input bool            InpRestorePanel      = true;        // Pulihkan isian pane
 
 input group "=== Tampilan Chart ==="
 input bool            InpDraw              = true;        // Gambar zona & garis di chart
+input bool            InpShowAllZones      = true;        // Gambar SEMUA zona terdeteksi (seperti iScalp Pro)
+input int             InpShowZonesMax      = 30;          // Maksimal zona yang digambar (terdekat ke harga, 0 = semua)
+input bool            InpShowZonesChartTF  = false;       // Hanya gambar zona dari TF chart yang sedang dibuka
 input color           InpSupplyColor       = C'255,205,210'; // Warna zona DBD (Sell)
 input color           InpDemandColor       = C'200,235,225'; // Warna zona RBR (Buy)
 input color           InpCeilingColor      = clrHotPink;  // Warna Ceiling
@@ -2301,6 +2306,77 @@ void DeleteLevel(const string name)
    ObjectDelete(0, name + "_T");
   }
 
+//--- semua zona hidup yang terdeteksi: isi penuh = layak dipakai EA,
+//    garis putus-putus = terdeteksi tapi ditolak filter (reaction / belum ada pivot)
+string ZoneKind(const SZone &z)
+  {
+   if(z.dir > 0)
+      return z.orig ? "RBR" : "DBR";
+   return z.orig ? "DBD" : "RBD";
+  }
+
+void DrawAllZones(const datetime tRight)
+  {
+   ObjectsDeleteAll(0, OBJ_PFX + "AZ");
+   if(!InpShowAllZones)
+      return;
+   int n = ArraySize(g_zones);
+   if(n <= 0)
+      return;
+   int    idx[];
+   double dist[];
+   ArrayResize(idx, n);
+   ArrayResize(dist, n);
+   int m = 0;
+   for(int k = 0; k < n; k++)
+     {
+      if(!g_zones[k].valid)
+         continue;
+      if(InpShowZonesChartTF && g_zones[k].tf != _Period)
+         continue;
+      idx[m]  = k;
+      dist[m] = ZoneDistance(g_zones[k]);
+      m++;
+     }
+   int lim = (InpShowZonesMax > 0) ? MathMin(m, InpShowZonesMax) : m;
+   for(int a = 0; a < lim; a++)
+     {
+      int b = a;
+      for(int c = a + 1; c < m; c++)
+         if(dist[c] < dist[b])
+            b = c;
+      if(b != a)
+        {
+         int    ti = idx[a];  idx[a]  = idx[b];  idx[b]  = ti;
+         double td = dist[a]; dist[a] = dist[b]; dist[b] = td;
+        }
+      int k = idx[a];
+      bool ok = (g_zones[k].orig || InpAllowReaction) && (!InpRequirePivot || g_zones[k].piv > 0) &&
+                !IsUsed(g_zones[k].dir, g_zones[k].tForm);
+      color  clr  = (g_zones[k].dir < 0) ? InpSupplyColor : InpDemandColor;
+      string name = OBJ_PFX + "AZ" + IntegerToString(a);
+      string info = ZoneKind(g_zones[k]) + " " + TFName(g_zones[k].tf) + " p" + IntegerToString(g_zones[k].piv);
+      ObjectCreate(0, name, OBJ_RECTANGLE, 0, g_zones[k].tStart, g_zones[k].hi, tRight, g_zones[k].lo);
+      ObjectSetInteger(0, name, OBJPROP_COLOR, ok ? clr : (g_zones[k].dir < 0 ? clrIndianRed : clrSeaGreen));
+      ObjectSetInteger(0, name, OBJPROP_FILL, ok);
+      ObjectSetInteger(0, name, OBJPROP_STYLE, ok ? STYLE_SOLID : STYLE_DOT);
+      ObjectSetInteger(0, name, OBJPROP_BACK, true);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      ObjectSetString(0, name, OBJPROP_TOOLTIP, info + " " + P(g_zones[k].lo) + " - " + P(g_zones[k].hi) +
+                      (ok ? " (layak)" : " (ditolak filter)"));
+      string tn = name + "_T";
+      ObjectCreate(0, tn, OBJ_TEXT, 0, g_zones[k].tStart, g_zones[k].dir < 0 ? g_zones[k].hi : g_zones[k].lo);
+      ObjectSetString(0, tn, OBJPROP_TEXT, info);
+      ObjectSetInteger(0, tn, OBJPROP_COLOR, g_zones[k].dir < 0 ? clrIndianRed : clrSeaGreen);
+      ObjectSetInteger(0, tn, OBJPROP_FONTSIZE, 7);
+      ObjectSetString(0, tn, OBJPROP_FONT, "Arial");
+      ObjectSetInteger(0, tn, OBJPROP_ANCHOR, g_zones[k].dir < 0 ? ANCHOR_LEFT_LOWER : ANCHOR_LEFT_UPPER);
+      ObjectSetInteger(0, tn, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, tn, OBJPROP_HIDDEN, true);
+     }
+  }
+
 void DrawChart(const bool force)
   {
    if(!InpDraw)
@@ -2316,6 +2392,7 @@ void DrawChart(const bool force)
    datetime tRight = tNow + ps * 20;
    datetime tLabel = tNow + ps * 3;
 
+   DrawAllZones(tRight);
    if(g_sup.valid)
       DrawRect(OBJ_PFX + "SUP", g_sup.tStart, g_sup.hi, tRight, g_sup.lo, InpSupplyColor);
    else
