@@ -42,6 +42,11 @@ DEF = dict(
     InpPipSize=0.10, InpDeleteSideOnClose=True, InpCancelAllOnSL=True,
     InpTPShiftEnable=True, InpTPShiftMinLayers=3, InpMaxSpread=0.40,
     InpBaseMaxRangeATR=0.0,   # (baru, belum ada di EA) range 1 candle base maks x ATR, 0 = off
+    InpPivotMode=0,           # 0 = pivot dari kunjungan candle (EA v3.0), 1 = pivot dari titik ZigZag
+    InpZZDepth=5, InpZZDeviation=2, InpZZBackstep=2,   # setting ZigZag EA asli
+    InpPickLastPivot=True,    # mode ZigZag: pilih zona yang disentuh pivot terakhir
+    InpSLRiskMult=0.0,
+    InpZoneLegWick=False,     # zona ikut wick candle leg-out pertama (seperti EA asli)        # >0: SL = Entry + X * (CL - Entry), seperti EA asli (3.0)
 )
 TFMIN = {"M1": 1, "M2": 2, "M3": 3, "M4": 4, "M5": 5, "M6": 6, "M10": 10, "M15": 15}
 INF = 1 << 60
@@ -117,6 +122,8 @@ class Sim:
         dH = np.maximum.reduceat(h, ds); dL = np.minimum.reduceat(l, ds); dC = c[de - 1]
         self.datr = sma_atr(dH, dL, dC, 14)
         self.dcount = np.arange(len(ds)) + 1
+        for tf in self.tfs:
+            zigzag(tf, p["InpZZDepth"], p["InpZZDeviation"] * 0.01, p["InpZZBackstep"])
         self._build_zones()
 
     # ------------------------------------------------------------------ deteksi
@@ -194,6 +201,11 @@ class Sim:
                         legEnds[k] = legEnd
                 if kstar is None:
                     continue
+                if p["InpZoneLegWick"]:
+                    if d > 0:
+                        lo = min(lo, tf.L[e + 1])
+                    else:
+                        hi = max(hi, tf.H[e + 1])
                 ls = max(0, s - LM)
                 if ls >= s:
                     continue
@@ -242,7 +254,15 @@ class Sim:
                 tr = np.flatnonzero(inn[:-1] & out[1:]) + 1
                 tr = tr[tr > f]
                 piv = tr + j0
-        v = dict(death=death, tAfter=tAfter, piv=piv)
+        # pivot ZigZag: titik swing (Λ untuk supply, V untuk demand) setelah leg-out yang
+        # menyentuh base tanpa menembus distal
+        if z["dir"] < 0:
+            ix, vv, fx = tf.zzH
+            m = (ix > le) & (ix < j1) & (vv >= z["lo"]) & (vv < z["hi"])
+        else:
+            ix, vv, fx = tf.zzL
+            m = (ix > le) & (ix < j1) & (vv <= z["hi"]) & (vv > z["lo"])
+        v = dict(death=death, tAfter=tAfter, piv=piv, zzi=ix[m], zzf=fx[m])
         z["var"][le] = v
         return v
 
@@ -250,6 +270,68 @@ class Sim:
     def norm(self, x):
         return round(x * 100) / 100.0
 
+
+
+def zigzag(tf, depth, dev, backstep):
+    """ZigZag bawaan MT5 (Examples/ZigZag.mq5). Hasil: titik swing high/low beserta bar
+    saat titik itu menjadi final (tidak bisa digeser lagi = saat swing lawan pertama muncul)."""
+    H, L, N = tf.H, tf.L, tf.N
+    hmap = np.zeros(N); lmap = np.zeros(N)
+    lastlow = lasthigh = 0.0
+    for sh in range(depth - 1, N):
+        val = L[sh - depth + 1:sh + 1].min()
+        if val == lastlow:
+            val = 0.0
+        else:
+            lastlow = val
+            if L[sh] - val > dev:
+                val = 0.0
+            else:
+                for b in range(1, backstep + 1):
+                    r = lmap[sh - b]
+                    if r != 0 and r > val:
+                        lmap[sh - b] = 0.0
+        lmap[sh] = val if L[sh] == val else 0.0
+        val = H[sh - depth + 1:sh + 1].max()
+        if val == lasthigh:
+            val = 0.0
+        else:
+            lasthigh = val
+            if val - H[sh] > dev:
+                val = 0.0
+            else:
+                for b in range(1, backstep + 1):
+                    r = hmap[sh - b]
+                    if r != 0 and r < val:
+                        hmap[sh - b] = 0.0
+        hmap[sh] = val if H[sh] == val else 0.0
+    # pemotongan akhir: selang-seling high / low
+    verts = []          # [idx, val, kind(+1 high/-1 low), fixbar]
+    state = 0
+    for sh in range(N):
+        hm, lm = hmap[sh], lmap[sh]
+        if state == 0:
+            if hm != 0:
+                verts.append([sh, H[sh], 1, INF]); state = -1
+            if lm != 0:
+                verts.append([sh, L[sh], -1, INF]); state = 1
+        elif state == 1:     # cari puncak
+            if lm != 0 and lm < verts[-1][1] and hm == 0:
+                verts[-1] = [sh, lm, -1, INF]
+            if hm != 0 and lm == 0:
+                verts[-1][3] = sh
+                verts.append([sh, hm, 1, INF]); state = -1
+        else:                # cari lembah
+            if hm != 0 and hm > verts[-1][1] and lm == 0:
+                verts[-1] = [sh, hm, 1, INF]
+            if lm != 0 and hm == 0:
+                verts[-1][3] = sh
+                verts.append([sh, lm, -1, INF]); state = 1
+    a = np.array(verts, dtype=float).reshape(-1, 4)
+    def pick(k):
+        m = a[:, 2] == k
+        return a[m, 0].astype(int), a[m, 1], np.minimum(a[m, 3], 1e15).astype(np.int64)
+    tf.zzH = pick(1); tf.zzL = pick(-1)
 
 
 def run(data, p, verbose=False):
@@ -342,8 +424,13 @@ def run(data, p, verbose=False):
                 if z["dir"] > 0 and z["lo"] >= bid:
                     continue
                 pv = int(np.searchsorted(v["piv"], last, side="right"))
+                plast = 0
+                if p["InpPivotMode"] == 1:
+                    mk = v["zzf"] <= last
+                    pv = int(mk.sum())
+                    plast = int(v["zzi"][mk].max()) if pv else -1
                 res.append(dict(ti=ti, tf=tf, dir=z["dir"], hi=z["hi"], lo=z["lo"], orig=z["orig"],
-                                piv=pv, tForm=z["tForm"], tStart=z["tStart"], tAfter=v["tAfter"],
+                                piv=pv, plast=plast, tForm=z["tForm"], tStart=z["tStart"], tAfter=v["tAfter"],
                                 atr=tf.atr[last] if last >= 0 else 0))
             active[ti] = keep
         return res
@@ -389,6 +476,10 @@ def run(data, p, verbose=False):
                 continue
             if best is None:
                 best = z; continue
+            if p["InpPivotMode"] == 1 and p["InpPickLastPivot"] and z["plast"] != best["plast"]:
+                if z["plast"] > best["plast"]:
+                    best = z
+                continue
             if p["InpZonePick"] == 1:
                 if zdist(z, bid, ask) < zdist(best, bid, ask):
                     best = z
@@ -513,6 +604,9 @@ def run(data, p, verbose=False):
                   slS=S.norm(ceil_ + rng * slPct / 100 + p["InpSLExtra"]),
                   slB=S.norm(floor_ - rng * slPct / 100 - p["InpSLExtra"]),
                   sp=sp, bp=bp, wf=wf, half=half)
+        if p["InpSLRiskMult"] > 0:
+            lv["slS"] = S.norm(sp[0] + p["InpSLRiskMult"] * (lv["clS"] - sp[0]))
+            lv["slB"] = S.norm(bp[0] - p["InpSLRiskMult"] * (bp[0] - lv["clB"]))
         # sentuhan
         if p["InpMaxTouches"] > 0:
             ks = (sup["ti"], sup["tAfter"], sp[0]) if sup else None

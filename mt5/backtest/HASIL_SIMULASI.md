@@ -39,3 +39,33 @@
 
 Setting A (default): plan dengan layer terisi sebagian +5951 USD, plan dengan semua 5 layer terisi -7123 USD.
 Kalibrasi (A dengan `InpWideLotFactor=1`, sebanding dengan MT5 FIXED 0.01 lot): -1421 USD.
+
+## Putaran 2: pivot ZigZag (setting EA asli iScalp Pro)
+
+Opsi baru simulator (belum ada di EA):
+- `InpPivotMode=1`: pivot = titik ZigZag (Depth 5, Deviation 2, Backstep 2), harus menyentuh base tanpa menembus distal.
+- `InpPickLastPivot`: pilih zona yang disentuh pivot terakhir.
+- `InpLegMaxBars=6` + `InpZoneLegWick=true`: leg-out boleh sampai 6 candle, dan wick candle leg-out pertama ikut masuk zona.
+  Dengan ini zona 11 Des 17:24–17:25 (3691.38–3698.01) cocok persis dengan zona EA asli.
+- `InpSLRiskMult`: SL = Entry + X × (CL − Entry). EA asli memakai 3.0 dengan CL buffer 20% area (`InpCLPct=5`).
+
+N7 = `InpPivotMode=1 InpRequirePivot=true InpLegMaxBars=6 InpZoneLegWick=true InpMinRange=20 InpTrendSingleSide=false InpMaxTouches=1`
+
+| Setting | Plan | Win | Net % | PF | Max DD % |
+|---|---|---|---|---|---|
+| N1 deteksi baru (pivot ZZ wajib) | 1050 | 62.5% | -173% | 0.90 | 225% |
+| N4 N1 + area >= 50 pips + trend off | 317 | 57.7% | -27% | 0.96 | 99% |
+| **N7 N4 + sentuhan maks 1** | 199 | 58.3% | **+98%** | 1.31 | 34% |
+| N7 + MinRange 15 / 25 / 30 | 236 / 168 / 149 | 59–62% | +105% / +85% / +144% | 1.30 / 1.32 / 1.72 | 28–37% |
+| N7 + LegMax 5 / 8 | 166 / 235 | 59.6% | +105% / +93% | 1.43 / 1.25 | 26% / 29% |
+| N7 + tanpa re-entry | 187 | 59.4% | +128% | 1.47 | 24% |
+| N7 + TP shift off | 186 | 46.8% | +81% | 1.21 | 55% |
+| N7 + trend on | 235 | 59.1% | +96% | 1.24 | 42% |
+| N7 + CL/SL EA asli | 209 | 52.6% | +42% | 1.13 | 57% |
+| N7 + M3,M5 | 58 | 58.6% | +10% | 1.08 | 23% |
+| N7 + ZigZag 12/5/3 | 87 | 51.7% | -17% | 0.91 | 81% |
+| N7 + pivot tidak wajib | 544 | 55.9% | -84% | 0.92 | 196% |
+| N7 + pivot lama (bukan ZZ) | 252 | 56.0% | +37% | 1.08 | 92% |
+
+Per bulan (N7): Sep +377 USD, Okt +121, Nov +44, Des (s/d 11) -51.
+Sebagian besar untung dari September. Perlu diuji di data lain (out-of-sample) sebelum dipakai.
