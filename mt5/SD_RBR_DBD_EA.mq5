@@ -21,12 +21,13 @@
 //|     teks "Label" kosong di panel.                                |
 //|  v3.13: setting diringkas jadi 36 input (6 grup); sisanya nilai |
 //|     tetap di kode (nilai default sama).                          |
+//|  v3.14: garis ZigZag di chart, bisa ON / OFF (InpShowZigZag).    |
 //|  Panel: mode lot % RISK / PIPS / FIXED / TAHAN, layer, pengali    |
 //|  lot per layer, Floor/Ceiling auto atau manual, tombol manual     |
 //|  Buy / Sell Limit, Close All, Delete PO, Running Trades, berita.  |
 //+------------------------------------------------------------------+
 #property copyright   "SD Zone EA"
-#property version     "3.13"
+#property version     "3.14"
 #property description "Scalping PAC (Pivot And Control): zona RBR (Buy) dan DBD (Sell), Buy/Sell Limit berlapis,"
 #property description "TP di garis tengah / opposing zone, Cut Loss buffer 30% & Stoploss pengaman, panel kontrol."
 
@@ -128,11 +129,16 @@ input group "=== 6. TAMPILAN ==="
 input bool            InpShowPanel         = true;        // Tampilkan panel
 input double          InpPanelScale        = 1.0;         // Skala panel (1.0 = normal)
 input bool            InpShowAllZones      = true;        // Gambar SEMUA zona terdeteksi (seperti iScalp Pro)
+input bool            InpShowZigZag        = true;        // Tampilkan ZigZag di chart (ON / OFF)
 input int             InpNewsTZHours       = 7;           // Zona waktu tampilan (jam dari GMT, WIB = 7)
 input string          InpNewsTZLabel       = "WIB";       // Nama zona waktu
 
 //--- Pengaturan lanjutan: nilai tetap (tidak tampil di jendela setting).
 //    Ubah di sini hanya jika benar-benar perlu, lalu compile ulang.
+const color           InpZZLineColor       = clrBlack;    // Warna garis ZigZag
+const color           InpZZDotColor        = clrDodgerBlue; // Warna titik puncak / lembah ZigZag
+const int             InpZZLineWidth       = 2;           // Tebal garis ZigZag
+const int             InpZZShowBars        = 1000;        // Jumlah bar TF chart yang digambar ZigZag-nya
 const string          InpComment          = "SDZ";        // Prefix komentar order
 const double          InpNearMaxPips      = 0;            // Area dianggap "dekat" jika jarak harga ke Entry <= X pips (0 = off)
 const int             InpLookback         = 1500;         // Jumlah bar yang dipindai per TF
@@ -615,7 +621,7 @@ datetime ZoneMinTime()
 //| Hasil: titik swing yang sudah final (titik terakhir yang masih    |
 //| bisa bergeser tidak diikutkan). kind: +1 = high (A), -1 = low (V) |
 //+------------------------------------------------------------------+
-int ZigZagPoints(const MqlRates &r[], const int last, int &vIdx[], double &vVal[], int &vKind[])
+int ZigZagPoints(const MqlRates &r[], const int last, int &vIdx[], double &vVal[], int &vKind[], const bool keepLast = false)
   {
    int depth = MathMax(1, InpZZDepth), back = MathMax(0, InpZZBackstep);
    double dev = InpZZDeviation * _Point;
@@ -695,8 +701,8 @@ int ZigZagPoints(const MqlRates &r[], const int last, int &vIdx[], double &vVal[
                 vIdx[m] = sh; vVal[m] = lm; vKind[m] = -1; m++; state = +1; }
            }
      }
-   //--- titik terakhir masih bisa bergeser (repaint): tidak dipakai
-   if(m > 0)
+   //--- titik terakhir masih bisa bergeser (repaint): tidak dipakai untuk trading
+   if(m > 0 && !keepLast)
      {
       m--;
       ArrayResize(vIdx, m); ArrayResize(vVal, m); ArrayResize(vKind, m);
@@ -2426,8 +2432,61 @@ void DrawAllZones(const datetime tRight)
      }
   }
 
+//--- ZigZag (Depth / Deviation / Backstep sama dengan yang dipakai EA) pada TF chart
+void DrawZigZag(const bool force)
+  {
+   static datetime lastBar = 0;
+   if(!InpShowZigZag)
+     {
+      if(lastBar != 0)
+         ObjectsDeleteAll(0, OBJ_PFX + "ZZ");
+      lastBar = 0;
+      return;
+     }
+   if(MQLInfoInteger(MQL_TESTER) && !MQLInfoInteger(MQL_VISUAL_MODE))
+      return;
+   datetime t0 = iTime(_Symbol, _Period, 0);
+   if(!force && t0 == lastBar)
+      return;
+   MqlRates r[];
+   ArraySetAsSeries(r, false);
+   int n = CopyRates(_Symbol, _Period, 0, InpZZShowBars, r);
+   if(n < InpZZDepth + 5)
+      return;
+   lastBar = t0;
+   int    vI[];
+   double vV[];
+   int    vK[];
+   int m = ZigZagPoints(r, n - 2, vI, vV, vK, true);
+   ObjectsDeleteAll(0, OBJ_PFX + "ZZ");
+   for(int i = 0; i < m; i++)
+     {
+      string d = OBJ_PFX + "ZZD" + IntegerToString(i);
+      ObjectCreate(0, d, OBJ_ARROW, 0, r[vI[i]].time, vV[i]);
+      ObjectSetInteger(0, d, OBJPROP_ARROWCODE, 159);
+      ObjectSetInteger(0, d, OBJPROP_COLOR, InpZZDotColor);
+      ObjectSetInteger(0, d, OBJPROP_WIDTH, 2);
+      ObjectSetInteger(0, d, OBJPROP_ANCHOR, vK[i] > 0 ? ANCHOR_BOTTOM : ANCHOR_TOP);
+      ObjectSetInteger(0, d, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, d, OBJPROP_HIDDEN, true);
+      ObjectSetString(0, d, OBJPROP_TOOLTIP, (vK[i] > 0 ? "ZigZag puncak " : "ZigZag lembah ") + P(vV[i]));
+      if(i == 0)
+         continue;
+      string ln = OBJ_PFX + "ZZL" + IntegerToString(i);
+      ObjectCreate(0, ln, OBJ_TREND, 0, r[vI[i - 1]].time, vV[i - 1], r[vI[i]].time, vV[i]);
+      ObjectSetInteger(0, ln, OBJPROP_COLOR, InpZZLineColor);
+      ObjectSetInteger(0, ln, OBJPROP_WIDTH, InpZZLineWidth);
+      ObjectSetInteger(0, ln, OBJPROP_RAY_RIGHT, false);
+      ObjectSetInteger(0, ln, OBJPROP_RAY_LEFT, false);
+      ObjectSetInteger(0, ln, OBJPROP_BACK, false);
+      ObjectSetInteger(0, ln, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, ln, OBJPROP_HIDDEN, true);
+     }
+  }
+
 void DrawChart(const bool force)
   {
+   DrawZigZag(force);
    if(!InpDraw)
       return;
    string sig = MakeSig() + (g_lvBasic ? "B" : "-") + (g_unlock ? "U" : "L") +
