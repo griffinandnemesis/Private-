@@ -1,0 +1,212 @@
+//@version=5
+// S&D Zone — indikator Supply & Demand otomatis (konsep mirip "iZone")
+// Prinsip kerja:
+//   1. Cari pola BASE -> IMPULS: 1..N candle kecil (base) lalu satu candle besar (leg-out).
+//      Leg-out turun  => Supply Zone (SZ). Leg-out naik => Demand Zone (DZ).
+//   2. Zona Pivot (opsional): wick + body dari swing high / swing low.
+//   3. Filter Daily ATR: zona yang lebih tebal dari X% ATR harian dibuang.
+//   4. Fresh / Not Fresh: zona fresh = belum pernah disentuh harga sejak terbentuk.
+//      Zona dihapus jika harga tembus garis Distal.
+//   5. Zona diberi nomor #1, #2, ... dari yang paling dekat dengan harga sekarang.
+//      P = Proximal (batas terdekat ke harga), D = Distal (batas terjauh / acuan SL).
+//   6. Reference Line: harga Open dari timeframe besar (default 1 hari).
+indicator("S&D Zone (iZone-style)", shorttitle="SDZone", overlay=true, max_boxes_count=500, max_lines_count=50, max_bars_back=500)
+
+// ============================== INPUT ==============================
+grpZ = "Deteksi Zona"
+calibration = input.float(0.5, "Calibration", minval=0.1, maxval=0.9, step=0.05, group=grpZ, tooltip="Batas rasio body/range candle. Body <= Calibration x range = candle BASE. Body > Calibration x range = candle IMPULS. Nilai lebih kecil = syarat base lebih ketat, jadi zona lebih sedikit.")
+maxBase     = input.int(3, "Maks. jumlah candle base", minval=1, maxval=6, group=grpZ)
+impulseMult = input.float(1.0, "Min. range impuls (x ATR chart)", minval=0.0, step=0.1, group=grpZ, tooltip="Candle leg-out harus punya range (high-low) minimal sebesar ini dikali ATR(14) chart. Nilai lebih besar = hanya impuls yang kuat.")
+needBreak   = input.bool(true, "Leg-out harus close melewati base", group=grpZ)
+zoneMode    = input.string("Body to Wick", "Cara gambar zona", options=["Body to Wick", "Wick to Wick"], group=grpZ, tooltip="Body to Wick: Proximal di body candle base yang paling dekat ke harga. Wick to Wick: Proximal di ujung wick base, jadi zona lebih tebal.")
+hidePivot   = input.bool(false, "Hide Pivot Zone", group=grpZ)
+pivLen      = input.int(5, "Panjang pivot (kiri/kanan)", minval=2, maxval=50, group=grpZ)
+mitigation  = input.string("Close", "Zona batal jika Distal ditembus oleh", options=["Close", "Wick"], group=grpZ)
+
+grpA = "Filter Daily ATR"
+useAtrFilter = input.bool(true, "Enable Filter Daily ATR", group=grpA)
+maxAtrPct    = input.float(100, "Maximum Area by Daily ATR (%)", minval=1, group=grpA, tooltip="Tebal zona (jarak P ke D) maksimal = persen ini x ATR harian. 100 = maksimal 1x ATR harian.")
+atrLenD      = input.int(14, "Panjang ATR harian", minval=1, group=grpA)
+
+grpR = "Reference Line"
+showRef  = input.bool(true, "Enable Reference Line", group=grpR)
+refTF    = input.timeframe("D", "Common Timeframe", group=grpR, tooltip="Garis harga Open dari timeframe ini. Pilih timeframe yang sama atau lebih besar dari chart.")
+refColor = input.color(color.green, "Reference Line Color", group=grpR)
+
+grpD = "Tampilan"
+maxShow    = input.int(5, "Jumlah zona per sisi", minval=1, maxval=20, group=grpD)
+extendBars = input.int(30, "Perpanjang zona ke kanan (bar)", minval=0, maxval=400, group=grpD)
+showText   = input.bool(true, "Tampilkan label P / D", group=grpD)
+textSizeIn = input.string("small", "Ukuran teks", options=["tiny", "small", "normal"], group=grpD)
+
+grpS = "Supply Color Settings"
+colFreshS = input.color(color.new(#ef5350, 75), "Fresh Supply", group=grpS)
+colOldS   = input.color(color.new(#ef5350, 90), "Not Fresh Supply", group=grpS)
+
+grpDm = "Demand Color Settings"
+colFreshD = input.color(color.new(#26a69a, 75), "Fresh Demand", group=grpDm)
+colOldD   = input.color(color.new(#26a69a, 90), "Not Fresh Demand", group=grpDm)
+
+// ============================== DATA ==============================
+type Zone
+    float prox
+    float dist
+    int   leftBar
+    int   bornBar
+    bool  isSupply
+    bool  isPivot
+    bool  fresh = true
+
+var zones = array.new<Zone>()
+var drawn = array.new<box>()
+var line refExt = na
+
+atrChart = ta.atr(14)
+// ATR harian dari hari yang SUDAH selesai ([1] + lookahead_on = tidak repaint)
+dailyAtr = request.security(syminfo.tickerid, "D", ta.atr(atrLenD)[1], lookahead=barmerge.lookahead_on)
+// Open timeframe besar diketahui sejak awal periode, jadi aman dipakai dengan lookahead_on
+refOpen  = request.security(syminfo.tickerid, refTF, open, lookahead=barmerge.lookahead_on)
+newRef   = timeframe.change(refTF)
+
+ph = ta.pivothigh(high, pivLen, pivLen)
+pl = ta.pivotlow(low, pivLen, pivLen)
+
+txtSize = switch textSizeIn
+    "tiny"   => size.tiny
+    "normal" => size.normal
+    => size.small
+
+// ============================== FUNGSI ==============================
+isBase(int k) =>
+    r = high[k] - low[k]
+    r <= 0 ? true : math.abs(close[k] - open[k]) <= calibration * r
+
+passesAtr(float p, float d) =>
+    ok = math.abs(d - p) > 0
+    if useAtrFilter and not na(dailyAtr)
+        ok := ok and math.abs(d - p) <= dailyAtr * maxAtrPct / 100
+    ok
+
+addZone(Zone z) =>
+    zones.push(z)
+    if zones.size() > 300
+        zones.shift()
+
+fmt(float v) =>
+    str.tostring(v, format.mintick)
+
+drawSide(array<float> dists, array<int> idxs, bool supply) =>
+    if dists.size() > 0
+        ord = dists.sort_indices(order.ascending)
+        n = math.min(maxShow, ord.size())
+        for j = 0 to n - 1
+            z = zones.get(idxs.get(ord.get(j)))
+            bg = supply ? (z.fresh ? colFreshS : colOldS) : (z.fresh ? colFreshD : colOldD)
+            bd = color.new(bg, math.max(color.t(bg) - 50, 0))
+            topV = math.max(z.prox, z.dist)
+            botV = math.min(z.prox, z.dist)
+            txt = showText ? (supply ? "SZ" : "DZ") + " #" + str.tostring(j + 1) + " P: " + fmt(z.prox) + " D: " + fmt(z.dist) + (z.isPivot ? " (Pv)" : "") + (z.fresh ? "" : " *") : ""
+            b = box.new(math.max(z.leftBar, bar_index - 4900), topV, bar_index + extendBars, botV, border_color=bd, border_width=1, border_style=z.isPivot ? line.style_dotted : line.style_solid, bgcolor=bg, text=txt, text_size=txtSize, text_color=chart.fg_color, text_halign=text.align_right, text_valign=text.align_center)
+            drawn.push(b)
+
+// ============================== LOGIKA ==============================
+// Semua perubahan zona hanya dihitung saat candle close, jadi zona tidak repaint.
+if barstate.isconfirmed
+    // 1) Perbarui zona lama: tersentuh => Not Fresh, tembus Distal => dihapus
+    if zones.size() > 0
+        for i = zones.size() - 1 to 0
+            z = zones.get(i)
+            if z.isSupply
+                broken = mitigation == "Close" ? close > z.dist : high > z.dist
+                if broken
+                    zones.remove(i)
+                else if high >= z.prox and z.fresh
+                    z.fresh := false
+                    alert("Harga menyentuh Fresh Supply P: " + fmt(z.prox) + " D: " + fmt(z.dist) + " (" + syminfo.ticker + ")", alert.freq_once_per_bar_close)
+            else
+                broken = mitigation == "Close" ? close < z.dist : low < z.dist
+                if broken
+                    zones.remove(i)
+                else if low <= z.prox and z.fresh
+                    z.fresh := false
+                    alert("Harga menyentuh Fresh Demand P: " + fmt(z.prox) + " D: " + fmt(z.dist) + " (" + syminfo.ticker + ")", alert.freq_once_per_bar_close)
+
+    // 2) Deteksi pola Base -> Impuls (candle saat ini = leg-out)
+    r0 = high - low
+    isImpulse = r0 > 0 and math.abs(close - open) > calibration * r0 and r0 >= impulseMult * atrChart and close != open
+    if isImpulse
+        nBase = 0
+        for k = 1 to maxBase
+            if isBase(k)
+                nBase += 1
+            else
+                break
+        if nBase > 0
+            baseHi = high[1]
+            baseLo = low[1]
+            bodyHi = math.max(open[1], close[1])
+            bodyLo = math.min(open[1], close[1])
+            if nBase > 1
+                for k = 2 to nBase
+                    baseHi := math.max(baseHi, high[k])
+                    baseLo := math.min(baseLo, low[k])
+                    bodyHi := math.max(bodyHi, math.max(open[k], close[k]))
+                    bodyLo := math.min(bodyLo, math.min(open[k], close[k]))
+            if close < open
+                // Supply: Proximal di bawah, Distal di atas (termasuk wick leg-out)
+                p = zoneMode == "Body to Wick" ? bodyLo : baseLo
+                d = math.max(baseHi, high)
+                if (not needBreak or close < baseLo) and passesAtr(p, d)
+                    addZone(Zone.new(p, d, bar_index - nBase, bar_index, true, false, true))
+            else
+                // Demand: Proximal di atas, Distal di bawah
+                p = zoneMode == "Body to Wick" ? bodyHi : baseHi
+                d = math.min(baseLo, low)
+                if (not needBreak or close > baseHi) and passesAtr(p, d)
+                    addZone(Zone.new(p, d, bar_index - nBase, bar_index, false, false, true))
+
+    // 3) Zona Pivot: wick + body dari swing high / swing low
+    if not hidePivot
+        if not na(ph)
+            d = high[pivLen]
+            p = math.max(open[pivLen], close[pivLen])
+            if passesAtr(p, d)
+                z = Zone.new(p, d, bar_index - pivLen, bar_index, true, true, true)
+                for k = 0 to pivLen - 1
+                    if high[k] >= p
+                        z.fresh := false
+                addZone(z)
+        if not na(pl)
+            d = low[pivLen]
+            p = math.min(open[pivLen], close[pivLen])
+            if passesAtr(p, d)
+                z = Zone.new(p, d, bar_index - pivLen, bar_index, false, true, true)
+                for k = 0 to pivLen - 1
+                    if low[k] <= p
+                        z.fresh := false
+                addZone(z)
+
+// ============================== GAMBAR ==============================
+if barstate.islast
+    for b in drawn
+        b.delete()
+    drawn.clear()
+    supDist = array.new<float>()
+    supIdx  = array.new<int>()
+    demDist = array.new<float>()
+    demIdx  = array.new<int>()
+    for [i, z] in zones
+        if z.isSupply
+            supDist.push(z.prox - close)
+            supIdx.push(i)
+        else
+            demDist.push(close - z.prox)
+            demIdx.push(i)
+    drawSide(supDist, supIdx, true)
+    drawSide(demDist, demIdx, false)
+
+    line.delete(refExt)
+    if showRef
+        refExt := line.new(bar_index, refOpen, bar_index + extendBars, refOpen, color=refColor, width=2, style=line.style_dashed)
+
+plot(showRef and not newRef ? refOpen : na, "Reference Line", refColor, 2, plot.style_linebr)

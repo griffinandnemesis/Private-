@@ -9,6 +9,8 @@ Indikator ini memberi sinyal **BUY/SELL**, lalu otomatis menggambar **Stop Loss 
 | `scalping_assistant_strategy.pine` | Versi backtest. Menguji strategi pada data masa lalu di *Strategy Tester* |
 | `scalping_100_strategi.pine` | 100 strategi scalping TF 5m dalam satu file. Pilih strategi lewat input "Nomor Strategi" |
 | `STRATEGI_100.md` | Daftar aturan ke-100 strategi dan tabel untuk mencatat hasil backtest |
+| `sd_zone_indicator.pine` | Indikator Supply & Demand otomatis (konsep mirip iZone): zona SZ/DZ bernomor, garis Proximal/Distal, status fresh, filter ATR harian, dan reference line |
+| `SD_ZONE.md` | Panduan cara kerja dan pengaturan indikator S&D Zone |
 
 ---
 
